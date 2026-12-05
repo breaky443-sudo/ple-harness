@@ -1,0 +1,138 @@
+# Kaggle PLE — kit check smoke on GitHub Actions (public repo, free runner).
+#
+# What this does (and does NOT do):
+# - Runs `kit validate` + `kit check` with the deterministic stub harness
+#   (PLE_STUB=1) and a tiny fake OpenAI-compatible model server that only
+#   answers the kit `model` probe with "OK".
+# - It does NOT run any dev-set task, does NOT touch the HF gated dataset,
+#   and uses no real key: MODEL_API_KEY is a dummy string written in this
+#   job only, never committed.
+# - It can NEVER print `ready to submit`: submission.yaml uses the local-only
+#   openai-compatible placeholder model. Before real submission the model must
+#   change to a google-cloud/<id> model and artifacts/ must be generated.
+#   A green run here only proves build / model-probe / listen / smoke / MCP
+#   plumbing works on a machine with real Docker networking.
+#
+# Two corrections vs the first draft in 免费机器方案.md §4.3 (verified
+# against upstream-ple/kit/__main__.py, kit/check.py, kit/models.py):
+# 1. PLE_STUB=1 in --env-file NEVER reaches the serve container: kit only
+#    forwards model variables + submission.yaml `env:` into it
+#    (check.runtime docstring: "No other variable of `values` reaches the
+#    serve container"). So the stub flag is injected into submission.yaml
+#    `env:` in the working tree only (uncommitted; the files stage only
+#    warns about uncommitted files) and never committed.
+# 2. The kit `model` stage probes MODEL_BASE_URL/chat/completions directly
+#    through the egress proxy, so the placeholder https://llm.example.org/v1
+#    would fail even with the stub. --model-base-url points at a fake model
+#    server on the runner (http://localhost:8090/v1, rewritten by kit to
+#    host.docker.internal:8090 for the serve container; plain http on
+#    loopback is the kit-supported path, see loopback_tls_problem).
+name: kit-check
+on:
+  workflow_dispatch: # manual trigger only; never runs dev-set tasks
+
+jobs:
+  kit-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache 2>/dev/null || true
+          df -h
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          uv tool install harbor==0.20.0 --with websockets
+
+      - name: Clone PLE kit (read-only reference)
+        run: git clone --depth 1 https://github.com/google-research/ple upstream-ple
+
+      - name: Create kit venv
+        run: |
+          uv venv .venv-kit --python 3.12
+          uv pip install --python .venv-kit/bin/python \
+            pyyaml websockets openai python-dotenv "huggingface-hub>=1.31,<2"
+
+      - name: Start stub model server (answers the kit model probe only)
+        run: |
+          cat > "$RUNNER_TEMP/fake_model.py" <<'EOF'
+          """Tiny fake OpenAI-compatible server for the kit `model` probe only.
+          It never answers a real harness turn: the harness itself runs with
+          PLE_STUB=1, so no model call is ever made during smoke/MCP tasks."""
+          import json
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          class H(BaseHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+
+              def _send(self, payload):
+                  body = json.dumps(payload).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def do_GET(self):
+                  if self.path.startswith("/v1/models"):
+                      self._send({"data": [{"id": "gpt-oss-120b"}]})
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length") or 0)
+                  self.rfile.read(n)  # probe body is ignored
+                  self._send({"choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+
+          ThreadingHTTPServer(("0.0.0.0", 8090), H).serve_forever()
+          EOF
+          nohup python3 "$RUNNER_TEMP/fake_model.py" > "$RUNNER_TEMP/fake_model.log" 2>&1 &
+          sleep 2
+          curl -s -X POST http://127.0.0.1:8090/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"gpt-oss-120b","messages":[{"role":"user","content":"hi"}]}'
+
+      - name: kit validate
+        run: PYTHONPATH=upstream-ple .venv-kit/bin/python -m kit validate .
+
+      - name: kit check (stub smoke)
+        run: |
+          # Inject PLE_STUB=1 into submission.yaml env: in the working tree
+          # ONLY. The kit `files` stage only warns about uncommitted files,
+          # and this line must never be committed (a submitted entry must
+          # never run the stub).
+          python3 - <<'EOF'
+          import pathlib
+          p = pathlib.Path("submission.yaml")
+          text = p.read_text()
+          assert "PLE_STUB" not in text, "PLE_STUB already in submission.yaml"
+          old = 'env:\n  MAX_OUTPUT_TOKENS: "32000"\n'
+          assert old in text, "submission.yaml env block changed; update this step"
+          p.write_text(text.replace(old, old + '  PLE_STUB: "1"\n'))
+          print("injected PLE_STUB=1 into working-tree submission.yaml (uncommitted)")
+          EOF
+          # Dummy key for the local-only placeholder model; written in this
+          # job only, never committed, never a real secret.
+          printf 'MODEL_API_KEY=dummy-local-stub-key\n' > "$RUNNER_TEMP/ple-kit.env"
+          PYTHONPATH=upstream-ple .venv-kit/bin/python -m kit check . \
+            --env-file "$RUNNER_TEMP/ple-kit.env" \
+            --model-base-url http://localhost:8090/v1
+          echo "--- check.json ---"
+          cat ~/.cache/plebench/ple-harness/check.json
+
+      - name: Upload kit logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-check-logs
+          path: |
+            ~/.cache/plebench/ple-harness/check.json
+            ~/.cache/plebench/ple-harness/*.log
+          if-no-files-found: warn
