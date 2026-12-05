@@ -226,9 +226,9 @@ class ConfigTests(unittest.TestCase):
         with open(ROOT / "submission.yaml", encoding="utf-8") as fh:
             cfg = yaml.safe_load(fh)
         self.assertRegex(cfg["name"], r"^[a-z0-9-]{2,39}$")
-        # Local-dev placeholder only: openai-compatible, never submittable.
-        self.assertTrue(str(cfg["model_api"]).startswith("openai-compatible/"))
-        self.assertTrue(str(cfg["model_base_url"]).startswith("https://"))
+        # Sponsored model: google-cloud/<id> is the only submittable form.
+        self.assertTrue(str(cfg["model_api"]).startswith("google-cloud/"))
+        self.assertNotIn("model_base_url", cfg)
         self.assertIn("serve.py", str(cfg["serve"]))
         self.assertIn("requirements.txt", str(cfg["install"]))
         self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "32000")
