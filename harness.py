@@ -266,7 +266,7 @@ class StubModel:
                 "id": "stub-2",
                 "name": "write_file",
                 "arguments": json.dumps(
-                    {"path": "/app/hello.txt", "content": "hello from ple-harness\n"}
+                    {"path": "/app/hello.txt", "content": "HELLO\n"}
                 ),
             }
         return ModelReply(
