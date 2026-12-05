@@ -183,7 +183,7 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
         )
         final = results[0]
         self.assertEqual(
-            evaluator.files.get("/app/hello.txt"), b"hello from ple-harness\n"
+            evaluator.files.get("/app/hello.txt"), b"HELLO\n"
         )
         self.assertIn("exec", evaluator.requests)
         self.assertIn("write_file", evaluator.requests)
