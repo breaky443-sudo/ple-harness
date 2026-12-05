@@ -7,9 +7,9 @@
 # - It does NOT run any dev-set task, does NOT touch the HF gated dataset,
 #   and uses no real key: MODEL_API_KEY is a dummy string written in this
 #   job only, never committed.
-# - It can NEVER print `ready to submit`: submission.yaml uses the local-only
-#   openai-compatible placeholder model. Before real submission the model must
-#   change to a google-cloud/<id> model and artifacts/ must be generated.
+# - It can print `ready to submit` on the kit stages it runs (the model is now
+#   google-cloud/gpt-oss-120b), but a real submission still needs artifacts/
+#   generated with that model, the dev-set runs, the Writeup, and the HF token.
 #   A green run here only proves build / model-probe / listen / smoke / MCP
 #   plumbing works on a machine with real Docker networking.
 #
@@ -21,12 +21,14 @@
 #    serve container"). So the stub flag is injected into submission.yaml
 #    `env:` in the working tree only (uncommitted; the files stage only
 #    warns about uncommitted files) and never committed.
-# 2. The kit `model` stage probes MODEL_BASE_URL/chat/completions directly
-#    through the egress proxy, so the placeholder https://llm.example.org/v1
-#    would fail even with the stub. --model-base-url points at a fake model
-#    server on the runner (http://localhost:8090/v1, rewritten by kit to
-#    host.docker.internal:8090 for the serve container; plain http on
-#    loopback is the kit-supported path, see loopback_tls_problem).
+# 2. The kit `model` stage probes MODEL_BASE_URL/chat/completions through the
+#    egress proxy. For a google-cloud model, --model-base-url is rejected; the
+#    probe must go through MODEL_PROXY_URL + MODEL_PROXY_KEY instead (kit
+#    check.py: model_base_url_flag_problem; models.environment appends /v1,
+#    so MODEL_PROXY_URL=http://localhost:8090 reaches /v1/chat/completions on
+#    the fake server). localhost is rewritten by kit to host.docker.internal
+#    for the serve container; plain http on loopback is the kit-supported
+#    path, see loopback_tls_problem.
 name: kit-check
 on:
   workflow_dispatch: # manual trigger only; never runs dev-set tasks
@@ -118,12 +120,12 @@ jobs:
           p.write_text(text.replace(old, old + '  PLE_STUB: "1"\n'))
           print("injected PLE_STUB=1 into working-tree submission.yaml (uncommitted)")
           EOF
-          # Dummy key for the local-only placeholder model; written in this
-          # job only, never committed, never a real secret.
-          printf 'MODEL_API_KEY=dummy-local-stub-key\n' > "$RUNNER_TEMP/ple-kit.env"
+          # Dummy proxy vars for the google-cloud model; the fake server on
+          # the runner answers the probe, so no real key is needed. Written
+          # in this job only, never committed, never a real secret.
+          printf 'MODEL_PROXY_URL=http://localhost:8090\nMODEL_PROXY_KEY=dummy-local-stub-key\n' > "$RUNNER_TEMP/ple-kit.env"
           PYTHONPATH=upstream-ple .venv-kit/bin/python -m kit check . \
-            --env-file "$RUNNER_TEMP/ple-kit.env" \
-            --model-base-url http://localhost:8090/v1
+            --env-file "$RUNNER_TEMP/ple-kit.env"
           echo "--- check.json ---"
           cat ~/.cache/plebench/ple-harness/check.json
 
