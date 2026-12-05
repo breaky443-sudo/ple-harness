@@ -1,0 +1,31 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# UNVERIFIED DRAFT -- local-dev placeholder only. DO NOT SUBMIT AS-IS.
+# model_api is an openai-compatible local model (free, self-hosted) so the
+# harness can be smoke-tested without a Google Cloud bill. The competition
+# accepts only google-cloud/<id> models, so kit check will NEVER report this
+# entry ready to submit. Before submitting, change model_api to one of the
+# 11 google-cloud/<id> models (e.g. google-cloud/gemini-3.8-flash), delete
+# model_base_url, and re-generate artifacts/ with that same model.
+# kit check has never been run on this file (no Docker/uv here yet).
+name: ple-harness
+model_api: openai-compatible/gpt-oss-120b
+model_base_url: https://llm.example.org/v1
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  MAX_OUTPUT_TOKENS: "32000"
