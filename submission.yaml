@@ -12,17 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# UNVERIFIED DRAFT -- local-dev placeholder only. DO NOT SUBMIT AS-IS.
-# model_api is an openai-compatible local model (free, self-hosted) so the
-# harness can be smoke-tested without a Google Cloud bill. The competition
-# accepts only google-cloud/<id> models, so kit check will NEVER report this
-# entry ready to submit. Before submitting, change model_api to one of the
-# 11 google-cloud/<id> models (e.g. google-cloud/gemini-3.8-flash), delete
-# model_base_url, and re-generate artifacts/ with that same model.
-# kit check has never been run on this file (no Docker/uv here yet).
+# model_api switched 2026-12-05 19:15 CST per user ("换"): google-cloud/gpt-oss-120b,
+# the sponsored variant of the same model used in smoke tests. model_base_url deleted.
+# Still needs artifacts/ regenerated with this model before submitting.
 name: ple-harness
-model_api: openai-compatible/gpt-oss-120b
-model_base_url: https://llm.example.org/v1
+model_api: google-cloud/gpt-oss-120b
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
