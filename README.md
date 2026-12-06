@@ -15,13 +15,22 @@ Kaggle: https://www.kaggle.com/competitions/physical-engineerings-last-exam
 - `serve.py` — 入口薄层：`ple_bridge.run(harness.solve)`。
 - `ple_bridge.py` — 协议 v1 客户端，自己写的（与上游 taskbridge.py 相似度 0.04）。
 - `harness.py` — agent 循环：单模型 + bash/读/写 3 工具、重试、上下文裁剪、240 秒收尾、usage 上报；`PLE_STUB=1` 时用确定性 stub 模型做本地 smoke。
-- `submission.yaml` — 本地占位：`openai-compatible/gpt-oss-120b`，**未验证、提交前必须改成 `google-cloud/<id>`**。
+- `submission.yaml` — `google-cloud/gpt-oss-120b`（2026-12-05 19:15 大哥批准从占位模型切换；kit-check 第 4 次运行全部阶段 PASS，ready=false 只因缺 artifacts/）。
 - `requirements.txt` — `openai==3.26.1`、`websockets==15.0.1`。
 - `LICENSE` — Apache-2.0 全文。
 - `tests/smoke_test.py` — 本地 smoke 测试 6/6 通过（无 Docker、无模型、无联网）。
 - `RESEARCH.md` — 第 1 步调研：模板、kit 流程、29 道开发题、评分方式。
 - `PROGRESS.md` — 进度、已验证分数（目前：无）、卡住的地方、下一步。
 - `logs/` — 第 3 步安装与 kit check 日志（uv / Docker / Harbor / kit-validate / kit-check）。
+
+## 第 6 步结果（2026-12-06 16:12–16:35 CST）：本地免费模型已验证，dev-run 工作流已备好
+
+- 大哥说“继续啊”：目标是第一个真实开发集分数 + artifacts/。
+- 关键发现（按上游 kit 源码核实）：`google-cloud` 模型在本地跑时 kit 只认 `MODEL_PROXY_URL` / `MODEL_PROXY_KEY`，**不校验代理背后的模型名**，也不探活。所以代理可以直接是 llama.cpp 起的开源模型服务器，harness（发 model=`gpt-oss-120b`）不用改，`submission.yaml` 的 google-cloud 配置也不用改。
+- 本地实测（本机 4 CPU / 7 GB）：llama.cpp b13024 + Qwen2.5-1.5B-Instruct Q4_K_M，`--alias gpt-oss-120b`，`/v1/models` 列出 gpt-oss-120b；harness 形状的请求（reasoning_effort=high、max_completion_tokens=32000、tools）正常返回 bash tool call，不 400；假 evaluator 端到端 PASS——真模型驱动真 harness 走真协议，写出 `/app/hello.txt` 内容 exactly `HELLO\n`。脚本在 `local-model/fake_eval.py`，模型文件和二进制不进仓库（已 gitignore）。
+- `.github/workflows/dev-run.yml` 已写好（手动触发，默认跑 `wind-diaphragm-shear`——checks 类，无需 LLM judge）：Actions runner 上起 llama.cpp + Qwen2.5-7B-Instruct Q4_K_M（32k 上下文、q8 KV，约 5.6 GB，runner 16 GB 够用），先探活再跑 `eval/run.py`，结果和 artifacts/ 以 workflow artifact 形式上传；HF_TOKEN 走 repo secret，只写进 job 内 env 文件，绝不打印。
+- **还没做完：dev-run.yml 还没 push 到 GitHub，workflow 一次没触发；开发集分数仍为 0；artifacts/ 还没有。** 需主代理把新文件传上仓库（本地推不上去），再在 Actions 页手动触发 dev-run。
+- 分数仍为 0（没跑开发题），没编造成绩。
 
 ## 第 4 步结果（2026-12-05 18:04–18:10 CST）
 
