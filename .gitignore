@@ -1,0 +1,20 @@
+# Upstream PLE kit reference clone (re-cloned read-only in CI; never commit it)
+upstream-ple/
+# Local virtualenvs
+.venv/
+.venv-kit/
+kaggle-ple-venv/
+# Python bytecode
+__pycache__/
+*.py[cod]
+# Local run logs (may contain environment details; kept local only)
+logs/
+# Local env files / secrets (never commit keys)
+*.env
+# Kit work cache
+.cache/
+# Local model server binaries/weights (downloaded, never commit; see local-model/)
+local-model/*.gguf
+local-model/*.tar.gz
+local-model/llama-b*/
+local-model/llama-server.log
