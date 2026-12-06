@@ -66,12 +66,44 @@ jobs:
       - name: Download llama.cpp + model weights
         run: |
           mkdir -p "$RUNNER_TEMP/llama"
-          curl -sL -o "$RUNNER_TEMP/llama.tar.gz" \
+          curl -fsSL -o "$RUNNER_TEMP/llama.tar.gz" \
             "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VERSION}/llama-${LLAMA_VERSION}-bin-ubuntu-x64.tar.gz"
           tar xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/llama"
-          ls "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server"
-          curl -sL -o "$RUNNER_TEMP/model.gguf" \
-            "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/${{ inputs.model_file }}"
+          if [ ! -x "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server" ]; then
+            echo "ERROR: llama-server missing or not executable after extraction"
+            ls -la "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/" || true
+            exit 1
+          fi
+          echo "llama-server OK"
+          # Download the model weights. --fail makes HTTP errors fail the
+          # step instead of silently saving an error page: dev-run #1 saved
+          # a 15-byte file and the step still passed, then llama-server
+          # could not start on it. Verify the file is really the ~4.4 GB
+          # GGUF (must be > 1 GB), retry up to 3 times, and dump the first
+          # 200 bytes on failure so a bad download is visible in the log.
+          for attempt in 1 2 3; do
+            echo "model download attempt $attempt/3"
+            if curl -fsSL -o "$RUNNER_TEMP/model.gguf" \
+              "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/${{ inputs.model_file }}"; then
+              size=$(stat -c%s "$RUNNER_TEMP/model.gguf")
+              echo "downloaded $size bytes"
+              if [ "$size" -gt 1000000000 ]; then
+                echo "model OK: $size bytes"
+                break
+              fi
+              echo "ERROR: model file too small ($size bytes, expected > 1 GB)"
+            else
+              echo "ERROR: curl failed (exit $?)"
+            fi
+            echo "--- first 200 bytes of downloaded file ---"
+            head -c 200 "$RUNNER_TEMP/model.gguf" 2>/dev/null || true
+            echo
+            if [ "$attempt" = "3" ]; then
+              echo "ERROR: model download failed after 3 attempts"
+              exit 1
+            fi
+            sleep 30
+          done
           ls -la "$RUNNER_TEMP/model.gguf"
 
       - name: Start local model server (alias gpt-oss-120b)
@@ -87,12 +119,21 @@ jobs:
             -c 32768 -ctk q8_0 -ctv q8_0 -t 4 -np 1 \
             > "$RUNNER_TEMP/llama-server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/llama-server.pid"
+          up=0
           for i in $(seq 1 60); do
             if curl -s -o /dev/null http://127.0.0.1:8080/v1/models; then
-              echo "model server up after ${i}s"; break
+              echo "model server up after $((i * 5))s"
+              up=1
+              break
             fi
             sleep 5
           done
+          if [ "$up" = "0" ]; then
+            echo "ERROR: model server did not answer /v1/models after 5 minutes"
+            echo "--- llama-server.log ---"
+            cat "$RUNNER_TEMP/llama-server.log" 2>/dev/null || echo "(no log file)"
+            exit 1
+          fi
           curl -s http://127.0.0.1:8080/v1/models
 
       - name: Preflight probe (harness-shaped request, must return a tool call)
