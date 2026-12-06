@@ -20,6 +20,13 @@
 # automatically. (Q4_0 / Q5_K_M are split the same way, so they are no
 # simpler; the only single-file quants in this repo are q2_k / q3_k_m.)
 #
+# dev-run #3 failed on a readiness race: /v1/models answers HTTP 503
+# {"error": "Loading model"} while the weights are still loading, and
+# plain curl exits 0 on a 503, so step 7 printed "model server up after
+# 5s" and the step 8 probe then failed with 503. Step 7 now waits until
+# the model id actually appears in the /v1/models list (10 min), and
+# the probe retries 503s for up to 5 min.
+#
 # Cost: $0. Public repo, free runner (4 vCPU / 16 GB), free HF weights,
 # HF_TOKEN is the repo secret (read-only token for the gated dev dataset).
 # The token is written into an env file inside the job only and never printed.
@@ -146,17 +153,28 @@ jobs:
             -c 32768 -ctk q8_0 -ctv q8_0 -t 4 -np 1 \
             > "$RUNNER_TEMP/llama-server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/llama-server.pid"
+          # Readiness = the model is actually loaded, not just the port
+          # answering. /v1/models returns HTTP 503 {"error": "Loading
+          # model"} while the weights are still loading (dev-run #3: the
+          # old check used plain curl, which exits 0 on a 503, so it
+          # printed "model server up after 5s" and the probe then failed
+          # with 503). Poll until the model list contains gpt-oss-120b;
+          # loading 4.68 GB on 4 vCPU can take minutes, so allow 10 min,
+          # polling every 10s and printing each response status.
           up=0
           for i in $(seq 1 60); do
-            if curl -s -o /dev/null http://127.0.0.1:8080/v1/models; then
-              echo "model server up after $((i * 5))s"
+            code=$(curl -s -o "$RUNNER_TEMP/models.json" -w "%{http_code}" http://127.0.0.1:8080/v1/models || true)
+            body=$(cat "$RUNNER_TEMP/models.json" 2>/dev/null || true)
+            echo "poll $i/60 after $((i * 10))s: HTTP $code: ${body:0:200}"
+            if [ "$code" = "200" ] && grep -qE '"id": ?"gpt-oss-120b"' "$RUNNER_TEMP/models.json"; then
+              echo "model server up after $((i * 10))s: gpt-oss-120b loaded"
               up=1
               break
             fi
-            sleep 5
+            sleep 10
           done
           if [ "$up" = "0" ]; then
-            echo "ERROR: model server did not answer /v1/models after 5 minutes"
+            echo "ERROR: gpt-oss-120b did not finish loading after 10 minutes"
             echo "--- llama-server.log ---"
             cat "$RUNNER_TEMP/llama-server.log" 2>/dev/null || echo "(no log file)"
             exit 1
@@ -168,8 +186,11 @@ jobs:
           # Same shape harness.py sends: model gpt-oss-120b, reasoning_effort
           # high, max_completion_tokens 32000, tools bash/read_file/write_file.
           # If the server 400s on any of those fields, fail here, not 3h in.
+          # A 503 means the model is still loading (dev-run #3 race): retry
+          # for up to 5 min instead of failing on the first 503. Any other
+          # error (400, connection failure, no tool call) fails immediately.
           python3 - <<'EOF'
-          import json, sys, urllib.request
+          import json, sys, time, urllib.request, urllib.error
           body = {
               "model": "gpt-oss-120b",
               "messages": [
@@ -189,11 +210,26 @@ jobs:
               data=json.dumps(body).encode(),
               headers={"Content-Type": "application/json", "Authorization": "Bearer dummy-local-key"},
           )
-          try:
-              resp = json.load(urllib.request.urlopen(req, timeout=600))
-          except Exception as exc:
-              print("PROBE FAILED:", exc)
-              sys.exit(1)
+          deadline = time.time() + 300  # retry 503s for up to 5 minutes
+          attempt = 0
+          while True:
+              attempt += 1
+              try:
+                  resp = json.load(urllib.request.urlopen(req, timeout=600))
+                  break
+              except urllib.error.HTTPError as exc:
+                  # 503 = model still loading (dev-run #3); wait and retry.
+                  # Any other HTTP error fails immediately.
+                  print(f"probe attempt {attempt}: HTTP {exc.code}")
+                  if exc.code == 503 and time.time() < deadline:
+                      print("server still loading, retrying in 15s ...")
+                      time.sleep(15)
+                      continue
+                  print("PROBE FAILED:", exc)
+                  sys.exit(1)
+              except Exception as exc:
+                  print("PROBE FAILED:", exc)
+                  sys.exit(1)
           calls = (resp.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []
           print("tool calls:", json.dumps(calls)[:500])
           if not any(c.get("function", {}).get("name") == "bash" for c in calls):
