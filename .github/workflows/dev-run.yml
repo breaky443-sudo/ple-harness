@@ -1,0 +1,166 @@
+# Kaggle PLE — run one dev-set task on GitHub Actions with a free local model.
+#
+# Why this exists: the entry declares model_api: google-cloud/gpt-oss-120b
+# (the sponsored Stage 2 model), but for local dev runs the kit reaches a
+# google-cloud model through MODEL_PROXY_URL / MODEL_PROXY_KEY. The kit does
+# NOT check the proxy's model name, so MODEL_PROXY_URL can point at any
+# OpenAI-compatible server that answers /v1/chat/completions with tool calls.
+# Here that server is llama.cpp serving Qwen2.5-7B-Instruct (Q4_K_M, free
+# weights from Hugging Face) under the alias gpt-oss-120b, so the harness
+# (which sends model="gpt-oss-120b") talks to it unchanged. submission.yaml
+# is NOT modified: the google-cloud config stays exactly as committed.
+#
+# Cost: $0. Public repo, free runner (4 vCPU / 16 GB), free HF weights,
+# HF_TOKEN is the repo secret (read-only token for the gated dev dataset).
+# The token is written into an env file inside the job only and never printed.
+#
+# Pick a `checks` task (no LLM judge needed) for the first run:
+# wind-diaphragm-shear is a pure calculation task, no world images, no judge.
+# Judge tasks (rubric / checks-judge) would also call this same server as
+# the judge via MODEL_PROXY_URL with model <name>-judge, which llama-server
+# answers with the same model.
+#
+# Limits to know: one task at a time (default_trials floors at 1 on a 4-CPU
+# runner); the harness may take hours on CPU inference; job timeout is 360
+# min (GitHub max). Results land in runs/ and artifacts/ and are uploaded
+# as workflow artifacts; artifacts/ must still be committed to the repo
+# (from the downloaded workflow artifact) before submission.
+name: dev-run
+on:
+  workflow_dispatch: # manual trigger only; never runs on push
+    inputs:
+      task:
+        description: "Dev task id from eval/dev_set.yaml (checks tasks need no judge)"
+        default: wind-diaphragm-shear
+        required: true
+        type: string
+      model_file:
+        description: "GGUF file in Qwen/Qwen2.5-7B-Instruct-GGUF"
+        default: qwen2.5-7b-instruct-q4_k_m.gguf
+        required: false
+        type: string
+
+jobs:
+  dev-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      LLAMA_VERSION: b13024
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache 2>/dev/null || true
+          df -h
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          uv tool install harbor==0.20.0 --with websockets
+
+      - name: Clone PLE kit (read-only reference)
+        run: git clone --depth 1 https://github.com/google-research/ple upstream-ple
+
+      - name: Download llama.cpp + model weights
+        run: |
+          mkdir -p "$RUNNER_TEMP/llama"
+          curl -sL -o "$RUNNER_TEMP/llama.tar.gz" \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VERSION}/llama-${LLAMA_VERSION}-bin-ubuntu-x64.tar.gz"
+          tar xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/llama"
+          ls "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server"
+          curl -sL -o "$RUNNER_TEMP/model.gguf" \
+            "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/${{ inputs.model_file }}"
+          ls -la "$RUNNER_TEMP/model.gguf"
+
+      - name: Start local model server (alias gpt-oss-120b)
+        run: |
+          # Serves on 0.0.0.0 so the serve container can reach it as
+          # host.docker.internal. 32k context with q8 KV cache fits in the
+          # runner's 16 GB next to the serve stack (model ~4.4 GB + KV ~1 GB).
+          "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server" \
+            -m "$RUNNER_TEMP/model.gguf" \
+            --host 0.0.0.0 --port 8080 \
+            --alias gpt-oss-120b \
+            --api-key dummy-local-key \
+            -c 32768 -ctk q8_0 -ctv q8_0 -t 4 -np 1 \
+            > "$RUNNER_TEMP/llama-server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/llama-server.pid"
+          for i in $(seq 1 60); do
+            if curl -s -o /dev/null http://127.0.0.1:8080/v1/models; then
+              echo "model server up after ${i}s"; break
+            fi
+            sleep 5
+          done
+          curl -s http://127.0.0.1:8080/v1/models
+
+      - name: Preflight probe (harness-shaped request, must return a tool call)
+        run: |
+          # Same shape harness.py sends: model gpt-oss-120b, reasoning_effort
+          # high, max_completion_tokens 32000, tools bash/read_file/write_file.
+          # If the server 400s on any of those fields, fail here, not 3h in.
+          python3 - <<'EOF'
+          import json, sys, urllib.request
+          body = {
+              "model": "gpt-oss-120b",
+              "messages": [
+                  {"role": "system", "content": "You are an expert engineer."},
+                  {"role": "user", "content": "List the files in /app."},
+              ],
+              "tools": [{"type": "function", "function": {
+                  "name": "bash",
+                  "description": "Run a bash command.",
+                  "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}],
+              "tool_choice": "auto",
+              "reasoning_effort": "high",
+              "max_completion_tokens": 32000,
+          }
+          req = urllib.request.Request(
+              "http://127.0.0.1:8080/v1/chat/completions",
+              data=json.dumps(body).encode(),
+              headers={"Content-Type": "application/json", "Authorization": "Bearer dummy-local-key"},
+          )
+          try:
+              resp = json.load(urllib.request.urlopen(req, timeout=600))
+          except Exception as exc:
+              print("PROBE FAILED:", exc)
+              sys.exit(1)
+          calls = (resp.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []
+          print("tool calls:", json.dumps(calls)[:500])
+          if not any(c.get("function", {}).get("name") == "bash" for c in calls):
+              print("PROBE FAILED: no bash tool call returned")
+              sys.exit(1)
+          print("PROBE OK: server returns bash tool calls")
+          EOF
+
+      - name: Run one dev task
+        run: |
+          # HF_TOKEN comes from the repo secret; MODEL_PROXY_URL points at
+          # the local llama-server. Never print the env file.
+          printf 'HF_TOKEN=%s\nMODEL_PROXY_URL=http://localhost:8080\nMODEL_PROXY_KEY=dummy-local-key\n' \
+            "${{ secrets.HF_TOKEN }}" > "$RUNNER_TEMP/ple-dev.env"
+          cd upstream-ple
+          uv run python eval/run.py "$GITHUB_WORKSPACE" \
+            --tasks "${{ inputs.task }}" \
+            --env-file "$RUNNER_TEMP/ple-dev.env" \
+            --out "$GITHUB_WORKSPACE/runs/dev-${{ inputs.task }}"
+          echo "--- results.json ---"
+          cat "$GITHUB_WORKSPACE/runs/dev-${{ inputs.task }}/results.json"
+
+      - name: Validate exported artifacts
+        run: |
+          cd upstream-ple
+          uv run python -m kit artifacts "$GITHUB_WORKSPACE" || true
+          ls -la "$GITHUB_WORKSPACE/artifacts/" 2>/dev/null || echo "no artifacts/ exported"
+
+      - name: Upload run outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-run-${{ inputs.task }}
+          path: |
+            runs/
+            artifacts/
+            ${{ runner.temp }}/llama-server.log
+          if-no-files-found: warn
