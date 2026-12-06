@@ -27,6 +27,14 @@
 # the model id actually appears in the /v1/models list (10 min), and
 # the probe retries 503s for up to 5 min.
 #
+# dev-run #4 failed on the same step for the opposite reason: the server
+# is started with --api-key dummy-local-key, but the readiness poll curl
+# sent no Authorization header, so every poll got HTTP 401 Invalid API
+# Key and the step ran out its 10 min — while the model had long since
+# loaded ("server is ready to serve" in llama-server.log). The poll (and
+# the final models curl) now send the same key as a Bearer token; the key
+# lives in one shell variable in the step so it can't drift apart again.
+#
 # Cost: $0. Public repo, free runner (4 vCPU / 16 GB), free HF weights,
 # HF_TOKEN is the repo secret (read-only token for the gated dev dataset).
 # The token is written into an env file inside the job only and never printed.
@@ -145,11 +153,16 @@ jobs:
           # runner's 16 GB next to the serve stack (model ~4.68 GB both
           # shards + KV ~1 GB). -m points at shard 1; llama.cpp loads
           # shard 2 from the same directory automatically.
+          # The server requires an API key on every /v1 call, so the same
+          # key is used for the launch AND for every curl below (dev-run
+          # #4: the poll sent no Authorization header, got 401 every time,
+          # and timed out after 10 min while the model was already loaded).
+          API_KEY="dummy-local-key"
           "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server" \
             -m "$RUNNER_TEMP/model/${{ inputs.model_file }}" \
             --host 0.0.0.0 --port 8080 \
             --alias gpt-oss-120b \
-            --api-key dummy-local-key \
+            --api-key "$API_KEY" \
             -c 32768 -ctk q8_0 -ctv q8_0 -t 4 -np 1 \
             > "$RUNNER_TEMP/llama-server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/llama-server.pid"
@@ -162,8 +175,10 @@ jobs:
           # loading 4.68 GB on 4 vCPU can take minutes, so allow 10 min,
           # polling every 10s and printing each response status.
           up=0
+          last_code="none"
           for i in $(seq 1 60); do
-            code=$(curl -s -o "$RUNNER_TEMP/models.json" -w "%{http_code}" http://127.0.0.1:8080/v1/models || true)
+            code=$(curl -s -H "Authorization: Bearer $API_KEY" -o "$RUNNER_TEMP/models.json" -w "%{http_code}" http://127.0.0.1:8080/v1/models || true)
+            last_code="$code"
             body=$(cat "$RUNNER_TEMP/models.json" 2>/dev/null || true)
             echo "poll $i/60 after $((i * 10))s: HTTP $code: ${body:0:200}"
             if [ "$code" = "200" ] && grep -qE '"id": ?"gpt-oss-120b"' "$RUNNER_TEMP/models.json"; then
@@ -174,12 +189,12 @@ jobs:
             sleep 10
           done
           if [ "$up" = "0" ]; then
-            echo "ERROR: gpt-oss-120b did not finish loading after 10 minutes"
+            echo "ERROR: readiness check never returned 200 with gpt-oss-120b loaded after 10 minutes (last HTTP status $last_code)"
             echo "--- llama-server.log ---"
             cat "$RUNNER_TEMP/llama-server.log" 2>/dev/null || echo "(no log file)"
             exit 1
           fi
-          curl -s http://127.0.0.1:8080/v1/models
+          curl -s -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models
 
       - name: Preflight probe (harness-shaped request, must return a tool call)
         run: |
