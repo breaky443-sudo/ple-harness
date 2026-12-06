@@ -10,6 +10,16 @@
 # (which sends model="gpt-oss-120b") talks to it unchanged. submission.yaml
 # is NOT modified: the google-cloud config stays exactly as committed.
 #
+# Q4_K_M is SPLIT into two files — there is no single-file
+# qwen2.5-7b-instruct-q4_k_m.gguf (dev-run #2 404'd on that URL):
+#   qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf  3,993,201,344 bytes
+#   qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf    689,872,288 bytes
+# (verified against the HF API file listing 2026-12-06; total ~4.68 GB).
+# Both shards are downloaded into the same directory and llama-server is
+# pointed at shard 1 with -m; llama.cpp discovers and loads shard 2
+# automatically. (Q4_0 / Q5_K_M are split the same way, so they are no
+# simpler; the only single-file quants in this repo are q2_k / q3_k_m.)
+#
 # Cost: $0. Public repo, free runner (4 vCPU / 16 GB), free HF weights,
 # HF_TOKEN is the repo secret (read-only token for the gated dev dataset).
 # The token is written into an env file inside the job only and never printed.
@@ -35,8 +45,8 @@ on:
         required: true
         type: string
       model_file:
-        description: "GGUF file in Qwen/Qwen2.5-7B-Instruct-GGUF"
-        default: qwen2.5-7b-instruct-q4_k_m.gguf
+        description: "First GGUF shard in Qwen/Qwen2.5-7B-Instruct-GGUF (shard 2 is derived by name)"
+        default: qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf
         required: false
         type: string
 
@@ -65,7 +75,7 @@ jobs:
 
       - name: Download llama.cpp + model weights
         run: |
-          mkdir -p "$RUNNER_TEMP/llama"
+          mkdir -p "$RUNNER_TEMP/llama" "$RUNNER_TEMP/model"
           curl -fsSL -o "$RUNNER_TEMP/llama.tar.gz" \
             "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VERSION}/llama-${LLAMA_VERSION}-bin-ubuntu-x64.tar.gz"
           tar xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/llama"
@@ -75,44 +85,61 @@ jobs:
             exit 1
           fi
           echo "llama-server OK"
-          # Download the model weights. --fail makes HTTP errors fail the
-          # step instead of silently saving an error page: dev-run #1 saved
-          # a 15-byte file and the step still passed, then llama-server
-          # could not start on it. Verify the file is really the ~4.4 GB
-          # GGUF (must be > 1 GB), retry up to 3 times, and dump the first
-          # 200 bytes on failure so a bad download is visible in the log.
-          for attempt in 1 2 3; do
-            echo "model download attempt $attempt/3"
-            if curl -fsSL -o "$RUNNER_TEMP/model.gguf" \
-              "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/${{ inputs.model_file }}"; then
-              size=$(stat -c%s "$RUNNER_TEMP/model.gguf")
-              echo "downloaded $size bytes"
-              if [ "$size" -gt 1000000000 ]; then
-                echo "model OK: $size bytes"
-                break
+          # Download the model weights. Q4_K_M is split into two shards
+          # (see header comment); both go into the same directory and
+          # llama-server is pointed at shard 1, which loads shard 2
+          # automatically. --fail makes HTTP errors fail the step instead
+          # of silently saving an error page: dev-run #1 saved a 15-byte
+          # file and the step still passed, then llama-server could not
+          # start on it; dev-run #2 404'd on the nonexistent single-file
+          # URL. Each file is validated (minimum size + GGUF magic bytes),
+          # retried up to 3 times, and the first 200 bytes are dumped on
+          # failure so a bad download is visible in the log.
+          MODEL_FILE="${{ inputs.model_file }}"
+          SHARD2="${MODEL_FILE/00001-of-00002/00002-of-00002}"
+          download_gguf() {
+            local file="$1" dest="$2" min_bytes="$3"
+            local attempt size magic
+            for attempt in 1 2 3; do
+              echo "download $file attempt $attempt/3"
+              if curl -fsSL -o "$dest" \
+                "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/$file"; then
+                size=$(stat -c%s "$dest")
+                magic=$(head -c 4 "$dest")
+                echo "downloaded $size bytes"
+                if [ "$size" -ge "$min_bytes" ] && [ "$magic" = "GGUF" ]; then
+                  echo "OK: $file ($size bytes, GGUF magic)"
+                  return 0
+                fi
+                echo "ERROR: $file failed validation (size $size, min $min_bytes, magic '$magic')"
+              else
+                echo "ERROR: curl failed (exit $?)"
               fi
-              echo "ERROR: model file too small ($size bytes, expected > 1 GB)"
-            else
-              echo "ERROR: curl failed (exit $?)"
-            fi
-            echo "--- first 200 bytes of downloaded file ---"
-            head -c 200 "$RUNNER_TEMP/model.gguf" 2>/dev/null || true
-            echo
-            if [ "$attempt" = "3" ]; then
-              echo "ERROR: model download failed after 3 attempts"
-              exit 1
-            fi
-            sleep 30
-          done
-          ls -la "$RUNNER_TEMP/model.gguf"
+              echo "--- first 200 bytes of downloaded file ---"
+              head -c 200 "$dest" 2>/dev/null || true
+              echo
+              if [ "$attempt" = "3" ]; then
+                echo "ERROR: $file download failed after 3 attempts"
+                return 1
+              fi
+              sleep 30
+            done
+          }
+          download_gguf "$MODEL_FILE" "$RUNNER_TEMP/model/$MODEL_FILE" 3000000000 || exit 1
+          if [ "$SHARD2" != "$MODEL_FILE" ]; then
+            download_gguf "$SHARD2" "$RUNNER_TEMP/model/$SHARD2" 500000000 || exit 1
+          fi
+          ls -la "$RUNNER_TEMP/model/"
 
       - name: Start local model server (alias gpt-oss-120b)
         run: |
           # Serves on 0.0.0.0 so the serve container can reach it as
           # host.docker.internal. 32k context with q8 KV cache fits in the
-          # runner's 16 GB next to the serve stack (model ~4.4 GB + KV ~1 GB).
+          # runner's 16 GB next to the serve stack (model ~4.68 GB both
+          # shards + KV ~1 GB). -m points at shard 1; llama.cpp loads
+          # shard 2 from the same directory automatically.
           "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server" \
-            -m "$RUNNER_TEMP/model.gguf" \
+            -m "$RUNNER_TEMP/model/${{ inputs.model_file }}" \
             --host 0.0.0.0 --port 8080 \
             --alias gpt-oss-120b \
             --api-key dummy-local-key \
