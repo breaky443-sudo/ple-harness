@@ -45,9 +45,17 @@
 # the judge via MODEL_PROXY_URL with model <name>-judge, which llama-server
 # answers with the same model.
 #
+# dev-run #5 failed in 1s at step 9: eval/run.py refuses an --out inside
+# the submission ("--out .../runs/dev-... is inside the submission ...;
+# choose a folder outside it"). The run output now goes to
+# $RUNNER_TEMP/runs/dev-<task>; step 10 imports that run's artifacts into
+# the submission with `kit artifacts <entry> --from <run>` (the kit's own
+# import path), and step 11 uploads the temp runs/ folder plus the
+# submission's (now populated) artifacts/.
+#
 # Limits to know: one task at a time (default_trials floors at 1 on a 4-CPU
 # runner); the harness may take hours on CPU inference; job timeout is 360
-# min (GitHub max). Results land in runs/ and artifacts/ and are uploaded
+# min (GitHub max). Results land in $RUNNER_TEMP/runs/ and artifacts/ and are uploaded
 # as workflow artifacts; artifacts/ must still be committed to the repo
 # (from the downloaded workflow artifact) before submission.
 name: dev-run
@@ -257,20 +265,33 @@ jobs:
         run: |
           # HF_TOKEN comes from the repo secret; MODEL_PROXY_URL points at
           # the local llama-server. Never print the env file.
+          # --out MUST be outside the submission: eval/run.py rejects an
+          # out dir inside it (dev-run #5 died in 1s on exactly this).
+          # The run (results.json, trials, artifacts/) lives under
+          # $RUNNER_TEMP/runs/; step 10 imports its artifacts into the
+          # submission and step 11 uploads both locations.
+          RUN_OUT="$RUNNER_TEMP/runs/dev-${{ inputs.task }}"
           printf 'HF_TOKEN=%s\nMODEL_PROXY_URL=http://localhost:8080\nMODEL_PROXY_KEY=dummy-local-key\n' \
             "${{ secrets.HF_TOKEN }}" > "$RUNNER_TEMP/ple-dev.env"
           cd upstream-ple
           uv run python eval/run.py "$GITHUB_WORKSPACE" \
             --tasks "${{ inputs.task }}" \
             --env-file "$RUNNER_TEMP/ple-dev.env" \
-            --out "$GITHUB_WORKSPACE/runs/dev-${{ inputs.task }}"
+            --out "$RUN_OUT"
           echo "--- results.json ---"
-          cat "$GITHUB_WORKSPACE/runs/dev-${{ inputs.task }}/results.json"
+          cat "$RUN_OUT/results.json"
 
       - name: Validate exported artifacts
         run: |
+          # --from imports this run's artifacts into the submission's
+          # artifacts/ (the kit's own import path, same merge logic as
+          # eval/run.py) and then reviews them against the server's rules.
+          # Without --from it would only review the (empty) artifacts/ the
+          # submission already had. Review output stays in the log even
+          # though the step does not fail the job on a rejection.
+          RUN_OUT="$RUNNER_TEMP/runs/dev-${{ inputs.task }}"
           cd upstream-ple
-          uv run python -m kit artifacts "$GITHUB_WORKSPACE" || true
+          uv run python -m kit artifacts "$GITHUB_WORKSPACE" --from "$RUN_OUT" || true
           ls -la "$GITHUB_WORKSPACE/artifacts/" 2>/dev/null || echo "no artifacts/ exported"
 
       - name: Upload run outputs
@@ -279,7 +300,7 @@ jobs:
         with:
           name: dev-run-${{ inputs.task }}
           path: |
-            runs/
+            ${{ runner.temp }}/runs/
             artifacts/
             ${{ runner.temp }}/llama-server.log
           if-no-files-found: warn
