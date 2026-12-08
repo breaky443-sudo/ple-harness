@@ -5,20 +5,36 @@
 # google-cloud model through MODEL_PROXY_URL / MODEL_PROXY_KEY. The kit does
 # NOT check the proxy's model name, so MODEL_PROXY_URL can point at any
 # OpenAI-compatible server that answers /v1/chat/completions with tool calls.
-# Here that server is llama.cpp serving Qwen2.5-7B-Instruct (Q4_K_M, free
+# Here that server is llama.cpp serving Qwen2.5-14B-Instruct (Q4_K_M, free
 # weights from Hugging Face) under the alias gpt-oss-120b, so the harness
 # (which sends model="gpt-oss-120b") talks to it unchanged. submission.yaml
 # is NOT modified: the google-cloud config stays exactly as committed.
 #
-# Q4_K_M is SPLIT into two files — there is no single-file
-# qwen2.5-7b-instruct-q4_k_m.gguf (dev-run #2 404'd on that URL):
-#   qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf  3,993,201,344 bytes
-#   qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf    689,872,288 bytes
-# (verified against the HF API file listing 2026-12-06; total ~4.68 GB).
-# Both shards are downloaded into the same directory and llama-server is
-# pointed at shard 1 with -m; llama.cpp discovers and loads shard 2
-# automatically. (Q4_0 / Q5_K_M are split the same way, so they are no
-# simpler; the only single-file quants in this repo are q2_k / q3_k_m.)
+# Dev-run #7 (2026-12-08) proved the 7B model is too weak for this task:
+# it used the tools but wrote a 0-byte submission.zip (`touch`, then
+# `zip -r` of the folder containing the zip itself) and gave up in prose.
+# Dev-run #8 switches to Qwen2.5-14B-Instruct Q4_K_M -- the largest model
+# that fits the free runner (see memory note below).
+#
+# Q4_K_M is SPLIT into three files -- there is no single-file
+# qwen2.5-14b-instruct-q4_k_m.gguf (dev-run #2 404'd on the 7B single
+# file the same way):
+#   qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf  3,991,999,872 bytes
+#   qwen2.5-14b-instruct-q4_k_m-00002-of-00003.gguf  3,989,373,504 bytes
+#   qwen2.5-14b-instruct-q4_k_m-00003-of-00003.gguf  1,006,737,120 bytes
+# (verified against the HF API file listing 2026-12-08; total ~8.99 GB).
+# All shards are downloaded into the same directory and llama-server is
+# pointed at shard 1 with -m; llama.cpp discovers and loads the rest
+# automatically. The download loop derives every shard from shard 1's
+# name, so it works for 2- and 3-shard files alike.
+#
+# Memory (GitHub ubuntu-latest: 4 vCPU / 16 GB): weights 8.99 GB + KV
+# cache. Qwen2.5-14B has 48 layers x 8 KV heads x 128 dim, so q8 KV is
+# 98,304 bytes/token: -c 32768 would need 3.22 GB (12.2 GB before the
+# serve container, Docker and the OS -- too tight), so -c is 16384
+# (KV 1.61 GB, model+KV ~10.6 GB, ~5 GB headroom). 16k still fits the
+# harness's 10k-token prompt budget + 4096-token output cap (14k).
+# The 7B setup ran -c 32768 comfortably (4.68 GB weights + 1.88 GB KV).
 #
 # dev-run #3 failed on a readiness race: /v1/models answers HTTP 503
 # {"error": "Loading model"} while the weights are still loading, and
@@ -67,9 +83,14 @@ on:
         default: wind-diaphragm-shear
         required: true
         type: string
+      model_repo:
+        description: "Hugging Face repo holding the GGUF shards (org/name)"
+        default: Qwen/Qwen2.5-14B-Instruct-GGUF
+        required: false
+        type: string
       model_file:
-        description: "First GGUF shard in Qwen/Qwen2.5-7B-Instruct-GGUF (shard 2 is derived by name)"
-        default: qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf
+        description: "First GGUF shard in the repo above (other shards are derived by name)"
+        default: qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf
         required: false
         type: string
 
@@ -108,25 +129,27 @@ jobs:
             exit 1
           fi
           echo "llama-server OK"
-          # Download the model weights. Q4_K_M is split into two shards
-          # (see header comment); both go into the same directory and
-          # llama-server is pointed at shard 1, which loads shard 2
+          # Download the model weights. Q4_K_M is split into several
+          # shards (see header comment); all go into the same directory
+          # and llama-server is pointed at shard 1, which loads the rest
           # automatically. --fail makes HTTP errors fail the step instead
           # of silently saving an error page: dev-run #1 saved a 15-byte
           # file and the step still passed, then llama-server could not
           # start on it; dev-run #2 404'd on the nonexistent single-file
           # URL. Each file is validated (minimum size + GGUF magic bytes),
           # retried up to 3 times, and the first 200 bytes are dumped on
-          # failure so a bad download is visible in the log.
+          # failure so a bad download is visible in the log. The shard
+          # count is parsed from shard 1's name (-00001-of-0000N), so the
+          # loop works for 2- and 3-shard files alike.
+          MODEL_REPO="${{ inputs.model_repo }}"
           MODEL_FILE="${{ inputs.model_file }}"
-          SHARD2="${MODEL_FILE/00001-of-00002/00002-of-00002}"
           download_gguf() {
             local file="$1" dest="$2" min_bytes="$3"
             local attempt size magic
             for attempt in 1 2 3; do
               echo "download $file attempt $attempt/3"
               if curl -fsSL -o "$dest" \
-                "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/$file"; then
+                "https://huggingface.co/$MODEL_REPO/resolve/main/$file"; then
                 size=$(stat -c%s "$dest")
                 magic=$(head -c 4 "$dest")
                 echo "downloaded $size bytes"
@@ -148,19 +171,29 @@ jobs:
               sleep 30
             done
           }
-          download_gguf "$MODEL_FILE" "$RUNNER_TEMP/model/$MODEL_FILE" 3000000000 || exit 1
-          if [ "$SHARD2" != "$MODEL_FILE" ]; then
-            download_gguf "$SHARD2" "$RUNNER_TEMP/model/$SHARD2" 500000000 || exit 1
+          SHARD_TOTAL=$(echo "$MODEL_FILE" | sed -n 's/.*-00001-of-0*\([0-9][0-9]*\)\.gguf/\1/p')
+          if [ -z "$SHARD_TOTAL" ]; then
+            echo "ERROR: cannot parse shard count from $MODEL_FILE (expected -00001-of-0000N.gguf)"
+            exit 1
           fi
+          echo "model has $SHARD_TOTAL shard(s)"
+          for i in $(seq 1 "$SHARD_TOTAL"); do
+            SHARD=$(printf "%s" "$MODEL_FILE" | sed "s/00001-of-0*${SHARD_TOTAL}/$(printf '%05d' "$i")-of-$(printf '%05d' "$SHARD_TOTAL")/")
+            # Shard 1 is ~4 GB; later shards are >= ~1 GB (14B shard 3).
+            if [ "$i" = "1" ]; then MIN_BYTES=3000000000; else MIN_BYTES=500000000; fi
+            download_gguf "$SHARD" "$RUNNER_TEMP/model/$SHARD" "$MIN_BYTES" || exit 1
+          done
           ls -la "$RUNNER_TEMP/model/"
 
       - name: Start local model server (alias gpt-oss-120b)
         run: |
           # Serves on 0.0.0.0 so the serve container can reach it as
-          # host.docker.internal. 32k context with q8 KV cache fits in the
-          # runner's 16 GB next to the serve stack (model ~4.68 GB both
-          # shards + KV ~1 GB). -m points at shard 1; llama.cpp loads
-          # shard 2 from the same directory automatically.
+          # host.docker.internal. 16k context with q8 KV cache: 14B
+          # weights are 8.99 GB and q8 KV is 98,304 bytes/token, so
+          # model+KV is ~10.6 GB on the 16 GB runner (see header note);
+          # -c 32768 would need 12.2 GB before the serve stack and is
+          # too tight. -m points at shard 1; llama.cpp loads the other
+          # shards from the same directory automatically.
           # The server requires an API key on every /v1 call, so the same
           # key is used for the launch AND for every curl below (dev-run
           # #4: the poll sent no Authorization header, got 401 every time,
@@ -171,7 +204,7 @@ jobs:
             --host 0.0.0.0 --port 8080 \
             --alias gpt-oss-120b \
             --api-key "$API_KEY" \
-            -c 32768 -ctk q8_0 -ctv q8_0 -t 4 -np 1 \
+            -c 16384 -ctk q8_0 -ctv q8_0 -t 4 -np 1 \
             > "$RUNNER_TEMP/llama-server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/llama-server.pid"
           # Readiness = the model is actually loaded, not just the port
@@ -180,15 +213,15 @@ jobs:
           # old check used plain curl, which exits 0 on a 503, so it
           # printed "model server up after 5s" and the probe then failed
           # with 503). Poll until the model list contains gpt-oss-120b;
-          # loading 4.68 GB on 4 vCPU can take minutes, so allow 10 min,
+          # loading 8.99 GB on 4 vCPU can take minutes, so allow 15 min,
           # polling every 10s and printing each response status.
           up=0
           last_code="none"
-          for i in $(seq 1 60); do
+          for i in $(seq 1 90); do
             code=$(curl -s -H "Authorization: Bearer $API_KEY" -o "$RUNNER_TEMP/models.json" -w "%{http_code}" http://127.0.0.1:8080/v1/models || true)
             last_code="$code"
             body=$(cat "$RUNNER_TEMP/models.json" 2>/dev/null || true)
-            echo "poll $i/60 after $((i * 10))s: HTTP $code: ${body:0:200}"
+            echo "poll $i/90 after $((i * 10))s: HTTP $code: ${body:0:200}"
             if [ "$code" = "200" ] && grep -qE '"id": ?"gpt-oss-120b"' "$RUNNER_TEMP/models.json"; then
               echo "model server up after $((i * 10))s: gpt-oss-120b loaded"
               up=1
@@ -197,7 +230,7 @@ jobs:
             sleep 10
           done
           if [ "$up" = "0" ]; then
-            echo "ERROR: readiness check never returned 200 with gpt-oss-120b loaded after 10 minutes (last HTTP status $last_code)"
+            echo "ERROR: readiness check never returned 200 with gpt-oss-120b loaded after 15 minutes (last HTTP status $last_code)"
             echo "--- llama-server.log ---"
             cat "$RUNNER_TEMP/llama-server.log" 2>/dev/null || echo "(no log file)"
             exit 1
