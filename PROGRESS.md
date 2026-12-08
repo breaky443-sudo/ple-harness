@@ -318,3 +318,18 @@ PASS in 0.58s
 - dev-run.yml、PROGRESS/README 更新、.gitignore 改动、local-model/fake_eval.py 都只在本地，未 push（本机 `gh` 未登录、无 GH_TOKEN；需主代理走 Windows B 浏览器传）。
 - workflow 一次没触发；开发集分数仍为 0；artifacts/ 还没有。
 - 风险提示（实话）：7B 模型在 4 vCPU 上生成约 10 tok/s，agent 循环几十轮可能跑数小时，6 小时 job 上限内能不能跑完一题要实测才知道；7B 的做题质量未知，首跑分数可能很低甚至 0——分数以实测为准，不编造。
+
+## Step 7 — dev-run #1–#6 与 run #6 死因修复（2026-12-07–08）
+
+- dev-run #1：模型文件只下了 15 字节（curl 无 --fail 悄悄失败）→ #2：Q4_K_M 是两个分卷，单文件 URL 404 → #3：第 7 步只等端口通就报 up，模型还在加载，探活 503 → #4：服务器设了 --api-key，轮询没带 Authorization，401 耗满 10 分钟 → #5：--out 在 submission 目录里被 eval/run.py 拒绝 → #6：终于真跑起来，3h48m，score 0.0。
+- run #6（run 47723713115）死因已从结果包核实，两个独立问题：
+  - (a) 模型只发了 1 次有效请求、3 步就 done：step 2 只调了一次 read_file，step 3 用散文+代码块回答、零工具调用，solve() 循环把无工具调用的纯文本回复直接当最终答案。deliverables 的 submission.zip 从没被创建，artifacts 门禁 `0 of 29 usable`，verifier ERR_NO_SUBMISSION。
+  - (b) 有效速度 0.1 tok/s 是假象：单次生成实际 3.5–4.8 tok/s、prompt 处理 7.5–11 tok/s；但 7 次尝试各生成约 6000 token（llama-server.log：task 22/5841/12259/18526/24870/31180/37430 的 max n_gen 5814–6412），每次都在 ~30 分钟被 1800 s 墙杀掉——非流式请求在整个回复完成前一个字节都不出，egress 代理按空闲 1800 s 断连（egress.log 每次 bytes_down 0），OpenAI 客户端 timeout=1800 同时触发，harness 原样重发同一请求。7 次 × 30 分钟全浪费，第 9 次偶然只生成 1366 token、11 分钟跑完。
+- 修复（本地提交 a406d54，只改 harness.py、submission.yaml、tests）：
+  - 流式调用（stream=True + include_usage）：token 持续流动，1800 s 墙按 chunk 计，不再杀生成中的请求。
+  - MAX_OUTPUT_TOKENS 32000 → 4096（harness 默认 + submission.yaml env；被 cap 截断的回复由已有 nudge 续写）。
+  - prompt 预算 10000 token（chars/4 估算），超了就裁旧 tool 结果——prompt 处理 ~8 tok/s，13k token 的 prompt 光处理就撞墙。
+  - system prompt 明文：回复正文不执行、不计分，代码必须用 bash 工具跑；首条回复必须调工具；无工具调用的回复只有在已调过工具时才算最终答案，否则 nudge（最多 3 次）。
+  - 没换模型：7B 本身能跑（探活、首题都通），瓶颈是超时重试机制不是模型能力；14B 未验证，不换。
+- 验证：新 tests/test_harness_guards.py 6/6（nudge 守卫 ×2、流式重组、prompt 预算 ×3）+ smoke 6/6；真机流式验证（本地 llama.cpp + Qwen2.5-1.5B）：正确返回 bash tool call，usage 齐全，251.6 s（本机慢，与 runner 无关）。
+- 待传：harness.py、submission.yaml、tests/smoke_test.py、tests/test_harness_guards.py（dev-run.yml 不动），传完触发 dev-run #7。

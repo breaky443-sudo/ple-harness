@@ -44,6 +44,23 @@ Guardrails (from DESIGN.md stage B)
   about context is fatal.
 * 240 s before the deadline the loop stops calling tools and asks for the
   final summary (``tool_choice="none"``).
+* Model calls stream (``stream=True``) so tokens flow continuously: the
+  evaluator's egress proxy kills a connection idle for 1800 s, and a
+  non-streaming 7B reply at ~4 tok/s can take longer than that to produce
+  its first byte. Streaming also makes the client's 1800 s timeout apply
+  per chunk instead of per request.
+* ``MAX_OUTPUT_TOKENS`` caps one reply (default 4096): at ~4 tok/s a
+  32000-token reply needs 2+ hours and is killed by the 1800 s wall on
+  every attempt, then retried from scratch. A reply cut off by the cap is
+  continued with a nudge, so capping costs turns, not work.
+* The prompt is kept under ``PROMPT_TOKEN_BUDGET`` (default 10000 tokens,
+  estimated as chars/4) by trimming old tool results, because prompt
+  processing on 4 CPU threads runs at ~8 tok/s and a 13k-token prompt
+  alone would hit the same 1800 s wall before the first token.
+* A text-only reply is only accepted as the final answer once the model
+  has actually called a tool. A model that answers in prose with code
+  pasted in its reply (never executed, never graded) gets a nudge
+  instead, up to MAX_NUDGES times.
 * Every model call reports token usage through ``session.usage``.
 """
 
@@ -63,7 +80,17 @@ RESULT_CHARS = 20_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
 MAX_NUDGES = 3
 CUT_KEEP = 1_000
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+# One reply is capped at 4096 tokens: at ~4 tok/s on 4 CPU threads a
+# 32000-token reply needs 2+ hours, but the egress proxy and the client
+# both kill a request after 1800 s, so the long reply never arrives and the
+# identical request is retried from scratch (run #6 burned 7 x 30 min this
+# way). A reply cut off by the cap is continued with a nudge.
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "4096"))
+# Prompt processing runs at ~8 tok/s on the same hardware, so a prompt over
+# ~13k tokens alone would hit the 1800 s wall before the first token is
+# generated. Keep prompts under this budget (chars/4 estimate) by trimming
+# old tool results; the trim only touches tool messages, never system/user.
+PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "10000"))
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)",
@@ -76,9 +103,16 @@ SYSTEM = (
     "in {workdir}. Read the task and every file it points to before you start. "
     "Do all arithmetic by running code, never in your head. Write each "
     "deliverable exactly where and in the format the task asks for, then open "
-    "it again and check it against the task. When you are done, reply without "
-    "calling a tool: a short summary of each deliverable, where it is, and the "
-    "key results."
+    "it again and check it against the task. "
+    "Your reply text is never executed and never graded — only files on disk "
+    "are graded. Never paste code into your reply: run it with the bash tool "
+    "instead. Your first reply must call a tool. A reply with no tool call "
+    "ends the run, so only reply without a tool call when every deliverable "
+    "exists on disk and you have just verified it with bash (ls the output "
+    "folder). Work in small steps: create a first complete version of each "
+    "deliverable early, then improve it in place. When you are done, reply "
+    "without calling a tool: a short summary of each deliverable, where it "
+    "is, and the key results."
 )
 
 
@@ -185,7 +219,12 @@ class OpenAIModel:
         tool_choice: str,
         timeout: float | None,
     ) -> ModelReply:
-        reply = await asyncio.wait_for(
+        # Streamed: tokens arrive continuously, so neither the egress proxy's
+        # 1800 s idle kill nor the client's 1800 s read timeout can fire
+        # while the model is still generating (a non-streaming call produces
+        # no bytes at all until the whole reply exists). Usage arrives in
+        # the final chunk when include_usage is set.
+        stream = await asyncio.wait_for(
             self._client.chat.completions.create(
                 model=self._model,
                 messages=self._mark_cache(messages),
@@ -193,34 +232,68 @@ class OpenAIModel:
                 tool_choice=tool_choice,
                 reasoning_effort=self._effort,
                 max_completion_tokens=MAX_OUTPUT_TOKENS,
+                stream=True,
+                stream_options={"include_usage": True},
             ),
             timeout=timeout,
         )
-        message = reply.choices[0].message
-        usage = None
-        if reply.usage is not None:
-            details = getattr(reply.usage, "prompt_tokens_details", None)
-            usage = {
-                "input": reply.usage.prompt_tokens,
-                "output": reply.usage.completion_tokens,
-                "cache": (getattr(details, "cached_tokens", 0) or 0),
-            }
-        calls = []
-        for call in message.tool_calls or []:
-            calls.append(
-                {
-                    "id": call.id,
-                    "name": call.function.name,
-                    "arguments": call.function.arguments or "{}",
+        text_parts: list[str] = []
+        calls: dict[int, dict[str, str]] = {}
+        usage: dict[str, int] | None = None
+        finish_reason: str | None = None
+        async for chunk in stream:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                details = getattr(chunk_usage, "prompt_tokens_details", None)
+                usage = {
+                    "input": chunk_usage.prompt_tokens,
+                    "output": chunk_usage.completion_tokens,
+                    "cache": (getattr(details, "cached_tokens", 0) or 0),
                 }
-            )
-        return ModelReply(
-            text=message.content or "",
-            tool_calls=calls,
-            usage=usage,
-            finish_reason=reply.choices[0].finish_reason,
-            raw_message=message.model_dump(exclude_none=True),
-        )
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            if choice.finish_reason:
+                finish_reason = choice.finish_reason
+            delta = choice.delta
+            if delta.content:
+                text_parts.append(delta.content)
+            for call in delta.tool_calls or []:
+                slot = calls.setdefault(
+                    call.index, {"id": "", "name": "", "arguments": ""}
+                )
+                if call.id:
+                    slot["id"] = call.id
+                fn = call.function
+                if fn is not None:
+                    if fn.name:
+                        slot["name"] = fn.name
+                    if fn.arguments:
+                        slot["arguments"] += fn.arguments
+        tool_calls = [
+            {
+                "id": slot["id"] or f"call-{i}",
+                "name": slot["name"],
+                "arguments": slot["arguments"] or "{}",
+            }
+            for i, slot in sorted(calls.items())
+            if slot["name"]
+        ]
+        text = "".join(text_parts)
+        raw_message: dict[str, Any] = {"role": "assistant", "content": text or None}
+        if tool_calls:
+            raw_message["tool_calls"] = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {
+                        "name": call["name"],
+                        "arguments": call["arguments"],
+                    },
+                }
+                for call in tool_calls
+            ]
+        return ModelReply(text, tool_calls, usage, finish_reason, raw_message)
 
 
 class StubModel:
@@ -324,8 +397,22 @@ async def run_tool(session: ple_bridge.Session, call: dict[str, Any]) -> str:
         return f"error: {type(exc).__name__}: {exc}"
 
 
+def _estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    """Rough prompt size in tokens (chars/4) for the wall-clock guard."""
+    total = 0
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, str):
+            total += len(content) // 4
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    total += len(str(part.get("text", ""))) // 4
+    return total
+
+
 async def _trim_context(
-    session: ple_bridge.Session, messages: list[dict[str, Any]]
+    session: ple_bridge.Session, messages: list[dict[str, Any]], reason: str = "context full"
 ) -> bool:
     """Cut the older half of long tool results to 1k chars. Returns False if
     there is nothing long left to cut, in which case the caller must give up
@@ -342,7 +429,7 @@ async def _trim_context(
             str(messages[n]["content"])[:CUT_KEEP]
             + "\n[... cut to save context; run the tool again if needed]"
         )
-    await session.log(f"context full: cut {len(long)} old tool results")
+    await session.log(f"{reason}: cut {len(long)} old tool results")
     return True
 
 
@@ -354,6 +441,7 @@ async def solve(session: ple_bridge.Session) -> str:
         {"role": "user", "content": session.instruction},
     ]
     nudges, head = 0, ""
+    tool_calls_made = 0
     waits = iter(RETRY_WAITS)
     while True:
         left = session.time_left()
@@ -367,6 +455,15 @@ async def solve(session: ple_bridge.Session) -> str:
                     "content": "Time is almost up. Stop and reply with your summary.",
                 }
             )
+        # Keep the prompt under budget: at ~8 tok/s prompt processing, an
+        # over-budget prompt alone would hit the 1800 s wall before the
+        # first token is generated, and the identical request would then be
+        # retried forever. Only tool messages are trimmed, never system/user.
+        while _estimate_tokens(messages) > PROMPT_TOKEN_BUDGET:
+            if not await _trim_context(
+                session, messages, "prompt over budget"
+            ):
+                break
         try:
             reply = await model.complete(
                 messages,
@@ -405,23 +502,33 @@ async def solve(session: ple_bridge.Session) -> str:
             session.final_message = text  # what goes out if time runs out first
         cut = reply.finish_reason == "length"
         if wrap_up or not reply.tool_calls:
-            if wrap_up or (reply.text and not cut) or nudges == MAX_NUDGES:
+            # A text-only reply ends the run ONLY if the model has already
+            # done real work with tools. Run #6 died here: the model wrote
+            # a plan in prose (code pasted in markdown, never executed) and
+            # the loop accepted it as the final answer after 1 tool call
+            # total — no deliverable on disk, score 0.
+            if wrap_up or nudges == MAX_NUDGES:
+                return session.final_message
+            if reply.text and not cut and tool_calls_made > 0:
                 return session.final_message
             nudges, head = nudges + 1, text
             if reply.raw_message.get("content"):
                 messages.append(reply.raw_message)
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "Your reply was cut off; continue where it stopped."
-                        if cut
-                        else "Continue the task, and finish with your summary."
-                    ),
-                }
-            )
+            if cut:
+                nudge = "Your reply was cut off; continue where it stopped."
+            elif tool_calls_made == 0:
+                nudge = (
+                    "You have not used any tool yet, so nothing on disk has "
+                    "changed and there is nothing to grade. Your reply text "
+                    "is not executed. Use the bash tool now to do the first "
+                    "step of the work — run code, do not paste it in your reply."
+                )
+            else:
+                nudge = "Continue the task, and finish with your summary."
+            messages.append({"role": "user", "content": nudge})
             continue
         nudges, head = 0, ""
+        tool_calls_made += len(reply.tool_calls)
         messages.append(reply.raw_message)
         for call in reply.tool_calls:
             await session.log(
