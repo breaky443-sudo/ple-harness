@@ -231,7 +231,7 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("model_base_url", cfg)
         self.assertIn("serve.py", str(cfg["serve"]))
         self.assertIn("requirements.txt", str(cfg["install"]))
-        self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "32000")
+        self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "4096")
 
     def test_required_files_and_license_headers(self) -> None:
         for name in ("serve.py", "harness.py", "ple_bridge.py", "LICENSE",
