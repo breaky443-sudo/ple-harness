@@ -61,6 +61,14 @@ Guardrails (from DESIGN.md stage B)
   has actually called a tool. A model that answers in prose with code
   pasted in its reply (never executed, never graded) gets a nudge
   instead, up to MAX_NUDGES times.
+* Before that final answer is accepted, the deliverable named in the
+  instruction is checked on disk: it must exist, be non-empty and open
+  as a zip with at least one entry. Run #7 died here -- the model said
+  "done" with a 0-byte submission.zip (created with write_file, then
+  `touch`, then `zip -r` of the folder containing the zip itself) and
+  the verifier could not read it. A bad deliverable earns up to
+  MAX_DELIVERABLE_NUDGES extra nudges to rebuild it; after that the run
+  ends with whatever is on disk rather than looping forever.
 * Every model call reports token usage through ``session.usage``.
 """
 
@@ -79,6 +87,12 @@ WRAP_UP_SEC = 240
 RESULT_CHARS = 20_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
 MAX_NUDGES = 3
+# A model that says "done" with a missing/empty/invalid deliverable gets
+# this many extra nudges to rebuild it (run #7: 0-byte submission.zip).
+MAX_DELIVERABLE_NUDGES = 2
+# The deliverable path is named in the instruction, e.g. "write your
+# deliverable to `/filesystem/.../output/submission.zip`".
+DELIVERABLE_RE = re.compile(r"(/[^\s\"'`]+?\.zip)")
 CUT_KEEP = 1_000
 # One reply is capped at 4096 tokens: at ~4 tok/s on 4 CPU threads a
 # 32000-token reply needs 2+ hours, but the egress proxy and the client
@@ -433,14 +447,92 @@ async def _trim_context(
     return True
 
 
+def _deliverable_path(session: ple_bridge.Session) -> str:
+    """Absolute path of the file the instruction says to deliver.
+
+    Parsed from the instruction (first absolute path ending in .zip);
+    falls back to <workdir>/output/submission.zip, the layout this task
+    uses, when the instruction names no zip.
+    """
+    match = DELIVERABLE_RE.search(session.instruction or "")
+    if match:
+        return match.group(1)
+    return os.path.join(session.workdir, "output", "submission.zip")
+
+
+async def _check_deliverable(session: ple_bridge.Session, path: str) -> str:
+    """Check the deliverable on disk. One of ok / ok_basic / missing /
+    empty / invalid / uncheckable.
+
+    Prefers a real zipfile check (python3 is expected in the task
+    container -- the agent is told to do its arithmetic in code); falls
+    back to the PK magic bytes when python3 is not on PATH. A zip must
+    contain at least one entry: an empty archive grades the same as no
+    file. Any failure to run the check at all is "uncheckable", and the
+    caller treats that as a pass -- the guard must never brick a good
+    run because the check itself broke.
+    """
+    safe = path.replace("'", "'\\''")
+    command = (
+        f"p='{safe}'\n"
+        "if [ ! -e \"$p\" ]; then echo MISSING\n"
+        "elif [ ! -s \"$p\" ]; then echo EMPTY\n"
+        "elif command -v python3 >/dev/null 2>&1; then\n"
+        "  if python3 -c \"import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]);"
+        " sys.exit(0 if z.testzip() is None and z.namelist() else 1)\" \"$p\""
+        " 2>/dev/null; then echo OK; else echo INVALID; fi\n"
+        "elif [ \"$(head -c 2 \"$p\")\" = \"PK\" ]; then echo OK_BASIC\n"
+        "else echo INVALID\n"
+        "fi"
+    )
+    try:
+        result = await session.exec(command)
+    except Exception as exc:  # noqa: BLE001 - guard must fail open
+        await session.log(f"deliverable check failed to run ({exc}); skipping guard")
+        return "uncheckable"
+    out = str(result.get("output", "")).strip().splitlines()
+    status = out[-1].strip().upper() if out else ""
+    if status in ("OK", "OK_BASIC", "MISSING", "EMPTY", "INVALID"):
+        return status.lower()
+    return "uncheckable"
+
+
+def _deliverable_nudge(path: str, status: str) -> str:
+    """Tell the model its deliverable is unusable and how to rebuild it."""
+    why = {
+        "missing": "the file does not exist yet",
+        "empty": (
+            "the file exists but is 0 bytes -- `touch` and `write_file` "
+            "with empty content do not create a deliverable"
+        ),
+        "invalid": "the file is not a readable zip",
+    }.get(status, "the file could not be verified")
+    return (
+        f"Your deliverable at {path} is unusable: {why}. Do not summarise "
+        "yet -- rebuild it for real. First write the actual files with "
+        "real content (run Python code with the bash tool; never `touch` "
+        "empty files and never paste code in your reply). Then create the "
+        "zip from the individual files, NOT by zipping the folder that "
+        "contains the zip itself (`zip -r output/submission.zip output` "
+        "fails because the zip is inside what it zips -- list the files "
+        "explicitly, e.g. `cd output && zip submission.zip *.xlsx *.dxf "
+        "*.pdf *.md`). Verify before your next summary with "
+        f"`python3 -c \"import zipfile; print(zipfile.ZipFile('{path}')"
+        ".namelist())\"` or `unzip -l`. Only reply without a tool call "
+        "once that check lists the files."
+    )
+
+
 async def solve(session: ple_bridge.Session) -> str:
     """Run the tool-calling loop until the model answers without a tool call."""
     model = choose_model()
+    deliverable_path = _deliverable_path(session)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM.format(workdir=session.workdir)},
         {"role": "user", "content": session.instruction},
     ]
     nudges, head = 0, ""
+    guard_nudges = 0
     tool_calls_made = 0
     waits = iter(RETRY_WAITS)
     while True:
@@ -510,7 +602,29 @@ async def solve(session: ple_bridge.Session) -> str:
             if wrap_up or nudges == MAX_NUDGES:
                 return session.final_message
             if reply.text and not cut and tool_calls_made > 0:
-                return session.final_message
+                # Deliverable guard (run #7): the model said "done" with
+                # a 0-byte submission.zip on disk and the verifier could
+                # not read it. Do not let a missing/empty/invalid
+                # deliverable into grading; give the model a chance to
+                # rebuild it first. An uncheckable result fails open --
+                # the guard must never brick a good run.
+                status = await _check_deliverable(session, deliverable_path)
+                if status in ("ok", "ok_basic", "uncheckable"):
+                    return session.final_message
+                if guard_nudges >= MAX_DELIVERABLE_NUDGES:
+                    await session.log(
+                        f"deliverable guard: {deliverable_path} is {status} "
+                        f"after {MAX_DELIVERABLE_NUDGES} nudges; ending run"
+                    )
+                    return session.final_message
+                guard_nudges += 1
+                head = text
+                if reply.raw_message.get("content"):
+                    messages.append(reply.raw_message)
+                messages.append(
+                    {"role": "user", "content": _deliverable_nudge(deliverable_path, status)}
+                )
+                continue
             nudges, head = nudges + 1, text
             if reply.raw_message.get("content"):
                 messages.append(reply.raw_message)

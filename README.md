@@ -28,7 +28,7 @@ Kaggle: https://www.kaggle.com/competitions/physical-engineerings-last-exam
 - 大哥说“继续啊”：目标是第一个真实开发集分数 + artifacts/。
 - 关键发现（按上游 kit 源码核实）：`google-cloud` 模型在本地跑时 kit 只认 `MODEL_PROXY_URL` / `MODEL_PROXY_KEY`，**不校验代理背后的模型名**，也不探活。所以代理可以直接是 llama.cpp 起的开源模型服务器，harness（发 model=`gpt-oss-120b`）不用改，`submission.yaml` 的 google-cloud 配置也不用改。
 - 本地实测（本机 4 CPU / 7 GB）：llama.cpp b13024 + Qwen2.5-1.5B-Instruct Q4_K_M，`--alias gpt-oss-120b`，`/v1/models` 列出 gpt-oss-120b；harness 形状的请求（reasoning_effort=high、max_completion_tokens=32000、tools）正常返回 bash tool call，不 400；假 evaluator 端到端 PASS——真模型驱动真 harness 走真协议，写出 `/app/hello.txt` 内容 exactly `HELLO\n`。脚本在 `local-model/fake_eval.py`，模型文件和二进制不进仓库（已 gitignore）。
-- `.github/workflows/dev-run.yml` 已写好（手动触发，默认跑 `wind-diaphragm-shear`——checks 类，无需 LLM judge）：Actions runner 上起 llama.cpp + Qwen2.5-7B-Instruct Q4_K_M（32k 上下文、q8 KV，约 5.6 GB，runner 16 GB 够用），先探活再跑 `eval/run.py`，结果和 artifacts/ 以 workflow artifact 形式上传；HF_TOKEN 走 repo secret，只写进 job 内 env 文件，绝不打印。
+- `.github/workflows/dev-run.yml` 已写好（手动触发，默认跑 `wind-diaphragm-shear`——checks 类，无需 LLM judge）：Actions runner 上起 llama.cpp + Qwen2.5-14B-Instruct Q4_K_M（16k 上下文、q8 KV，模型+KV 约 10.6 GB，runner 16 GB 够用），先探活再跑 `eval/run.py`，结果和 artifacts/ 以 workflow artifact 形式上传；HF_TOKEN 走 repo secret，只写进 job 内 env 文件，绝不打印。
 - **还没做完：dev-run.yml 还没 push 到 GitHub，workflow 一次没触发；开发集分数仍为 0；artifacts/ 还没有。** 需主代理把新文件传上仓库（本地推不上去），再在 Actions 页手动触发 dev-run。
 - 分数仍为 0（没跑开发题），没编造成绩。
 
