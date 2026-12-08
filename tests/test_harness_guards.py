@@ -23,6 +23,10 @@ Covers the two failures that cost dev-run #6 its score:
   reply alive past the egress proxy's 1800 s idle kill);
 * the prompt-budget trim must cut old tool results before the prompt
   alone would hit the same 1800 s wall in prompt processing.
+* the deliverable guard (run #7): a text-only summary must not end the
+  run while the named deliverable is missing, empty or an unreadable
+  zip -- the model gets nudges to rebuild it, and the run ends after
+  MAX_DELIVERABLE_NUDGES instead of looping forever.
 """
 
 import asyncio
@@ -47,6 +51,8 @@ class FakeSession:
         self.instruction = "Write the deliverable, then summarise."
         self.final_message = "Nothing delivered yet."
         self.exec_calls: list[str] = []
+        self.exec_outputs: list[str] = []  # popped in order; default "ok\n"
+        self.exec_raises: bool = False
         self.logs: list[str] = []
         self.usages: list[dict] = []
 
@@ -63,7 +69,10 @@ class FakeSession:
 
     async def exec(self, command: str, timeout_sec: int | None = None) -> dict:
         self.exec_calls.append(command)
-        return {"exit_code": 0, "output": "ok\n"}
+        if self.exec_raises:
+            raise RuntimeError("exec unavailable")
+        output = self.exec_outputs.pop(0) if self.exec_outputs else "ok\n"
+        return {"exit_code": 0, "output": output}
 
     async def read_file(self, path: str) -> bytes:
         raise AssertionError("read_file not used in this test")
@@ -137,7 +146,15 @@ class NudgeGuardTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             harness.choose_model = old
-        self.assertEqual(session.exec_calls, ["echo hi"])
+        # Only the model's own tool call, plus one guard check before the
+        # summary is accepted (the guard runs exec too).
+        self.assertEqual(
+            [c for c in session.exec_calls if "zipfile.ZipFile" not in c],
+            ["echo hi"],
+        )
+        self.assertEqual(
+            len([c for c in session.exec_calls if "zipfile.ZipFile" in c]), 1
+        )
         self.assertIn("Done. Wrote the deliverable", final)
         # The second model call must have carried the no-tool-yet nudge.
         nudge = model.seen_messages[1][-1]["content"]
@@ -171,7 +188,12 @@ class NudgeGuardTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             harness.choose_model = old
-        self.assertEqual(session.exec_calls, ["ls"])
+        # Only the model's own tool call, plus one guard check before the
+        # summary is accepted (the guard runs exec too).
+        self.assertEqual(
+            [c for c in session.exec_calls if "zipfile.ZipFile" not in c],
+            ["ls"],
+        )
         self.assertEqual(final, "Done.")
 
 
@@ -327,6 +349,148 @@ class PromptBudgetTests(unittest.IsolatedAsyncioTestCase):
         # 32000 at ~4 tok/s needs 2+ hours per reply; the 1800 s wall kills
         # it on every attempt (run #6). The cap must stay small.
         self.assertLessEqual(harness.MAX_OUTPUT_TOKENS, 8192)
+
+
+DELIVERABLE = (
+    "/filesystem/final_batch4__structural_task5_wind_diaphragm_shear_blind"
+    "/output/submission.zip"
+)
+
+
+def _tool_reply(command: str) -> harness.ModelReply:
+    return _reply(
+        "",
+        calls=[
+            {
+                "id": "c1",
+                "name": "bash",
+                "arguments": json.dumps({"command": command}),
+            }
+        ],
+        finish="tool_calls",
+    )
+
+
+class DeliverableGuardTests(unittest.IsolatedAsyncioTestCase):
+    def _session(self) -> FakeSession:
+        session = FakeSession()
+        session.instruction = (
+            "You are working in /filesystem/task. "
+            f"Write your deliverable to `{DELIVERABLE}`."
+        )
+        return session
+
+    def _guard_checks(self, session: FakeSession) -> list[str]:
+        return [c for c in session.exec_calls if "zipfile.ZipFile" in c]
+
+    async def test_empty_deliverable_gets_rebuild_nudge_then_ok(self) -> None:
+        """Run-#7 shape: model says done with a 0-byte zip; must rebuild."""
+        model = ScriptedModel(
+            [
+                _tool_reply("mkdir -p output"),
+                _reply("Done, wrote the deliverable."),
+                _tool_reply("python3 build.py && cd output && zip submission.zip *.xlsx"),
+                _reply("Done, rebuilt and verified."),
+            ]
+        )
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        try:
+            session = self._session()
+            # exec order: tool, guard, tool, guard.
+            session.exec_outputs = ["ok\n", "EMPTY\n", "ok\n", "OK\n"]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        self.assertEqual(len(self._guard_checks(session)), 2)
+        self.assertIn(DELIVERABLE, self._guard_checks(session)[0])
+        # The guard nudge (2nd model call after the 1st summary) names
+        # the problem and forbids faking files with touch.
+        nudge = model.seen_messages[2][-1]["content"]
+        self.assertIn("0 bytes", nudge)
+        self.assertIn("touch", nudge)
+        self.assertIn("zip -r output/submission.zip output", nudge)
+        self.assertIn("Done, rebuilt and verified.", final)
+
+    async def test_valid_deliverable_ends_run_immediately(self) -> None:
+        model = ScriptedModel(
+            [_tool_reply("ls"), _reply("Done.")]
+        )
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        try:
+            session = self._session()
+            session.exec_outputs = ["ok\n", "OK\n"]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        self.assertEqual(len(self._guard_checks(session)), 1)
+        self.assertEqual(final, "Done.")
+
+    async def test_invalid_deliverable_exhausts_nudges_then_ends(self) -> None:
+        """The guard must not loop forever if the model cannot rebuild."""
+        model = ScriptedModel(
+            [
+                _tool_reply("ls"),
+                _reply("Summary one."),
+                _tool_reply("touch output/submission.zip"),
+                _reply("Summary two."),
+                _tool_reply("touch output/submission.zip"),
+                _reply("Summary three."),
+            ]
+        )
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        try:
+            session = self._session()
+            session.exec_outputs = [
+                "ok\n", "INVALID\n", "ok\n", "INVALID\n", "ok\n", "INVALID\n",
+            ]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        self.assertEqual(len(self._guard_checks(session)), 3)
+        self.assertEqual(len(model.seen_messages), 6)
+        self.assertIn("Summary three.", final)
+        self.assertTrue(
+            any("deliverable guard" in log for log in session.logs)
+        )
+
+    def test_deliverable_path_parsed_from_instruction(self) -> None:
+        session = FakeSession()
+        session.instruction = (
+            "You are working in `/filesystem/task`. Read task.md first; "
+            f"write your deliverable to `{DELIVERABLE}`."
+        )
+        self.assertEqual(harness._deliverable_path(session), DELIVERABLE)  # type: ignore[arg-type]
+
+    def test_deliverable_path_falls_back_to_workdir(self) -> None:
+        session = FakeSession()
+        session.instruction = "Do the work, then summarise."
+        self.assertEqual(
+            harness._deliverable_path(session),  # type: ignore[arg-type]
+            "/app/output/submission.zip",
+        )
+
+    async def test_check_deliverable_maps_statuses(self) -> None:
+        session = FakeSession()
+        for output, want in [
+            ("MISSING\n", "missing"),
+            ("EMPTY\n", "empty"),
+            ("OK\n", "ok"),
+            ("OK_BASIC\n", "ok_basic"),
+            ("INVALID\n", "invalid"),
+            ("garbage\n", "uncheckable"),
+        ]:
+            session.exec_outputs = [output]
+            got = await harness._check_deliverable(session, DELIVERABLE)  # type: ignore[arg-type]
+            self.assertEqual(got, want)
+
+    async def test_check_deliverable_fails_open_on_exec_error(self) -> None:
+        session = FakeSession()
+        session.exec_raises = True
+        got = await harness._check_deliverable(session, DELIVERABLE)  # type: ignore[arg-type]
+        self.assertEqual(got, "uncheckable")
 
 
 if __name__ == "__main__":
