@@ -52,11 +52,26 @@ Guardrails (from DESIGN.md stage B)
 * ``MAX_OUTPUT_TOKENS`` caps one reply (default 4096): at ~4 tok/s a
   32000-token reply needs 2+ hours and is killed by the 1800 s wall on
   every attempt, then retried from scratch. A reply cut off by the cap is
-  continued with a nudge, so capping costs turns, not work.
+  continued with a nudge, so capping costs turns, not work. On Groq the
+  cap has a second job: it bounds the output tokens of every turn
+  against the free tier's 200,000 tokens/day.
 * The prompt is kept under ``PROMPT_TOKEN_BUDGET`` (default 10000 tokens,
   estimated as chars/4) by trimming old tool results, because prompt
   processing on 4 CPU threads runs at ~8 tok/s and a 13k-token prompt
   alone would hit the same 1800 s wall before the first token.
+* The model is now Groq's hosted ``openai/gpt-oss-120b`` (dev-run #9),
+  reached through the groq_proxy.py shim on localhost:8080, which
+  rewrites the model name the kit sends. Groq runs at ~500 tok/s, so the
+  6-hour job limit stops being the binding constraint; the binding
+  constraint is the free tier: 8,000 tokens/min and 200,000 tokens/day
+  per model (30 RPM / 1,000 RPD until 2026-12-14, reportedly 10 RPM /
+  100 RPD after). A 13k-token prompt exceeds the 8k TPM, so 429s are
+  expected on late turns: the OpenAI client retries them, this loop
+  retries them again honouring Retry-After, and the proxy shim retries
+  them a third time. Groq's automatic prompt caching means the repeated
+  prefix of each turn does not count toward TPM/TPD. Every model call
+  reports token usage through ``session.usage`` and the running total is
+  logged, with a warning at 150k tokens (75% of the daily cap).
 * A text-only reply is only accepted as the final answer once the model
   has actually called a tool. A model that answers in prose with code
   pasted in its reply (never executed, never graded) gets a nudge
@@ -99,17 +114,60 @@ CUT_KEEP = 1_000
 # both kill a request after 1800 s, so the long reply never arrives and the
 # identical request is retried from scratch (run #6 burned 7 x 30 min this
 # way). A reply cut off by the cap is continued with a nudge.
+# On Groq (dev-run #9) the cap has a second job: it bounds the output
+# tokens of every turn against the free tier's 200,000 tokens/day, and a
+# 4096-token reply at ~500 tok/s takes seconds, not half an hour.
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "4096"))
 # Prompt processing runs at ~8 tok/s on the same hardware, so a prompt over
 # ~13k tokens alone would hit the 1800 s wall before the first token is
 # generated. Keep prompts under this budget (chars/4 estimate) by trimming
 # old tool results; the trim only touches tool messages, never system/user.
+# On Groq (dev-run #9) the budget has a second job: the free tier allows
+# 8,000 tokens/min, so a prompt over ~13k tokens is a 429 even before the
+# model starts -- and the smaller the uncached tail, the more of each turn
+# Groq's automatic prompt cache absorbs (cached tokens do not count).
 PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "10000"))
+# Warn when the run's token total reaches this many tokens: the Groq free
+# tier caps at 200,000 tokens/day per model, and a run that crosses it
+# mid-task gets 429s until the cap resets at midnight UTC.
+GROQ_DAILY_TOKEN_WARN = 150_000
+# Extra 429 retries driven by the server's Retry-After header, beyond the
+# fixed RETRY_WAITS above. Bounded: without a cap a 429 loop could spin
+# until the evaluator kills the task.
+MAX_RETRY_AFTER_RETRIES = 8
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """Seconds from a 429's Retry-After header, if the error carries one.
+
+    The OpenAI client surfaces the response on the raised error
+    (``exc.response.headers``); httpx headers are case-insensitive. An
+    HTTP-date value is not parsed -- the caller falls back to its fixed
+    waits instead. Groq's TPM 429s carry a Retry-After in seconds, and
+    honouring it beats guessing: a 13k-token prompt needs ~2 minutes of
+    the 8k/min window before it can be sent again.
+    """
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    get = getattr(headers, "get", None)
+    if get is None:
+        return None
+    try:
+        value = get("retry-after") or get("Retry-After")
+    except Exception:  # noqa: BLE001 - a hostile headers object must not crash the loop
+        return None
+    if value is None:
+        return None
+    try:
+        seconds = float(str(value).strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
 
 SYSTEM = (
     "You are an expert engineer working on a task in a Linux container with "
@@ -535,6 +593,9 @@ async def solve(session: ple_bridge.Session) -> str:
     guard_nudges = 0
     tool_calls_made = 0
     waits = iter(RETRY_WAITS)
+    retry_after_retries = 0
+    total_in = total_out = total_cache = 0
+    warned_cap = False
     while True:
         left = session.time_left()
         wrap_up = left is not None and left < WRAP_UP_SEC
@@ -572,6 +633,21 @@ async def solve(session: ple_bridge.Session) -> str:
                     continue
                 raise
             wait = next(waits, None)
+            if status == 429:
+                # Honour the server's Retry-After when it has one: Groq's
+                # TPM 429s say how long the window needs (a 13k-token
+                # prompt needs ~2 min of the 8k/min window). The OpenAI
+                # client already retried 5 times inside complete(); this
+                # layer retries again, and the fixed waits are the floor,
+                # not the ceiling, when a longer wait is asked for.
+                retry_after = _retry_after_seconds(exc)
+                if retry_after is not None:
+                    if wait is None:
+                        if retry_after_retries < MAX_RETRY_AFTER_RETRIES:
+                            wait = min(retry_after, 300.0)
+                            retry_after_retries += 1
+                    else:
+                        wait = min(max(wait, retry_after), 300.0)
             if wait is None or not (
                 status is None or status in (408, 409, 429) or status >= 500
             ):
@@ -583,12 +659,33 @@ async def solve(session: ple_bridge.Session) -> str:
             continue
         waits = iter(RETRY_WAITS)
         if reply.usage:
+            in_tok = reply.usage.get("input", 0)
+            out_tok = reply.usage.get("output", 0)
+            cache_tok = reply.usage.get("cache", 0)
+            total_in += in_tok
+            total_out += out_tok
+            total_cache += cache_tok
             await session.usage(
                 MODEL or "stub",
-                reply.usage.get("input", 0),
-                reply.usage.get("output", 0),
-                reply.usage.get("cache", 0),
+                in_tok,
+                out_tok,
+                cache_tok,
             )
+            await session.log(
+                f"usage: +{in_tok} in / +{out_tok} out (cached {cache_tok}); "
+                f"run total {total_in} in / {total_out} out"
+            )
+            if (
+                not warned_cap
+                and total_in + total_out >= GROQ_DAILY_TOKEN_WARN
+            ):
+                warned_cap = True
+                await session.log(
+                    "WARNING: run total is approaching the Groq free daily "
+                    "cap (200,000 tokens/day per model); a run that crosses "
+                    "it gets 429s until the cap resets at midnight UTC. "
+                    "Cached prompt tokens do not count toward the cap."
+                )
         text = head + reply.text
         if text:
             session.final_message = text  # what goes out if time runs out first

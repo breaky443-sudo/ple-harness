@@ -9,21 +9,32 @@ Kaggle: https://www.kaggle.com/competitions/physical-engineerings-last-exam
 - 交件：Kaggle Writeup ≤2000 词（5 条评分标准 + 3 张必备图）+ GitHub 公开仓库 + 40 位 commit SHA。
 - 仓库根目录必须有：`submission.yaml`、`serve.py` / `harness.py`、Apache-2.0 或 MIT 协议、解压好的 `artifacts/`（≤512 MiB、1 万文件）。
 
+## 当前状态（2026-12-11）：改走 Groq，本地路线已死
+
+- dev-run #8 重跑（run 48035586630）6 小时只走约 15 轮就被 job 上限掐断：14B 在免费 runner 上生成 2.37→0.73 tok/s，每轮重读 10–13k token 对话要 15–50 分钟。7B 够快但太笨（#7 交 0 字节 zip）。本地 CPU 推理做不了这题。
+- 大哥已定走 Groq：`groq_proxy.py`（纯标准库）监听 localhost:8080，把 kit 发的 model 名改写成 `openai/gpt-oss-120b`，转发到 Groq（~500 tok/s）。免费层：30 RPM / 1,000 RPD / 8,000 TPM / 200,000 TPD；2026-12-14 起据报降为 10 RPM / 100 RPD（token 不变，待 key 到位后在 console Limits 页核实）。一轮完整 dev run 约 130–190k token，靠 prompt caching 装进 200k/天。详见 PROGRESS.md Step 9。
+- **卡住：API key 还没有。**大哥需在 console.groq.com 免费注册建 key，存为 GitHub Secret `GROQ_API_KEY`（走 Windows B 浏览器）。key 到位后先跑探活小测试（验证调用通 + 返回 bash tool call），再触发 dev-run #9。
+- 分数仍为 0（没跑开发题），没编造成绩。
+
 ## 目录
 
 - `upstream-ple/` — 上游 google-research/ple 只读参考克隆（2026-12-05）。**不要直接运行、复制或安装它里面的代码**，见 PROGRESS.md 的安全提示。已批：按 Apache-2.0 用 submission-template / minimal 作起点，保留版权头和 LICENSE。
 - `serve.py` — 入口薄层：`ple_bridge.run(harness.solve)`。
 - `ple_bridge.py` — 协议 v1 客户端，自己写的（与上游 taskbridge.py 相似度 0.04）。
-- `harness.py` — agent 循环：单模型 + bash/读/写 3 工具、重试、上下文裁剪、240 秒收尾、usage 上报；`PLE_STUB=1` 时用确定性 stub 模型做本地 smoke。
+- `harness.py` — agent 循环：单模型 + bash/读/写 3 工具、重试、上下文裁剪、240 秒收尾、usage 上报；`PLE_STUB=1` 时用确定性 stub 模型做本地 smoke。429 按 Retry-After 退避，每轮记 usage 累计（Groq 200k/天额度看板）。
+- `groq_proxy.py` — Groq 代理 shim（dev-run #9 起）：localhost:8080，把 kit 发的 model 名改写成 `openai/gpt-oss-120b` 再转发到 api.groq.com，429 按 Retry-After 重试 3 次，SSE 流式透传；`/v1/models` 本地回答。
 - `submission.yaml` — `google-cloud/gpt-oss-120b`（2026-12-05 19:15 大哥批准从占位模型切换；kit-check 第 4 次运行全部阶段 PASS，ready=false 只因缺 artifacts/）。
 - `requirements.txt` — `openai==3.26.1`、`websockets==15.0.1`。
 - `LICENSE` — Apache-2.0 全文。
 - `tests/smoke_test.py` — 本地 smoke 测试 6/6 通过（无 Docker、无模型、无联网）。
+- `tests/test_groq_proxy.py` — 代理测试 10/10（假 Groq 上游，无真 key）。
 - `RESEARCH.md` — 第 1 步调研：模板、kit 流程、29 道开发题、评分方式。
 - `PROGRESS.md` — 进度、已验证分数（目前：无）、卡住的地方、下一步。
 - `logs/` — 第 3 步安装与 kit check 日志（uv / Docker / Harbor / kit-validate / kit-check）。
 
 ## 第 6 步结果（2026-12-06 16:12–16:35 CST）：本地免费模型已验证，dev-run 工作流已备好
+
+> 历史记录：本节的 llama.cpp 方案已被 Step 9 的 Groq 方案取代（2026-12-11），dev-run.yml 已重写；此处保留当时的验证过程。
 
 - 大哥说“继续啊”：目标是第一个真实开发集分数 + artifacts/。
 - 关键发现（按上游 kit 源码核实）：`google-cloud` 模型在本地跑时 kit 只认 `MODEL_PROXY_URL` / `MODEL_PROXY_KEY`，**不校验代理背后的模型名**，也不探活。所以代理可以直接是 llama.cpp 起的开源模型服务器，harness（发 model=`gpt-oss-120b`）不用改，`submission.yaml` 的 google-cloud 配置也不用改。

@@ -342,3 +342,35 @@ PASS in 0.58s
   - dev-run.yml：新增 `model_repo` 输入（默认 Qwen/Qwen2.5-14B-Instruct-GGUF），`model_file` 默认改为 14B 分卷 1；下载循环从分卷 1 文件名解析分卷总数，逐个推导下载（2 卷和 3 卷都本地验过推导正确），大小校验阈值不变（分卷 1 ≥3 GB，其余 ≥500 MB）；启动 -c 32768 → 16384，探活轮询 60×10s → 90×10s（15 分钟，9 GB 模型加载更慢）。任务仍是 wind-diaphragm-shear，submission.yaml 的 google-cloud 配置没动，HF_TOKEN 用法没动，没花钱。
   - **交付物守卫（harness.py）**：模型说 done 之前，harness 从 instruction 里解析交付物路径（回落到 workdir/output/submission.zip），用 bash 检查文件存在、非空、且是合法 zip（python3 zipfile：testzip 通过且至少含 1 个文件；无 python3 时回落到 PK 魔数）。不合格就 nudge 模型重做（最多 2 次，nudge 里点名 #7 的两个错误：不许 touch 空文件、不许把 zip 压进自己所在的文件夹），实在做不出来再结束；检查本身失败时 fail open，不挡正常流程。wrap-up（时间快到）时不守卫，直接结束。
 - 验证：守卫 shell 命令本地实测 5 种情况全对（真 zip→OK、空文件→EMPTY、缺失→MISSING、非 zip→INVALID、0 条目空 zip→INVALID）；tests/test_harness_guards.py 13/13（含新守卫测试 7 个：空交付物重做、合法直接结束、无效耗尽 nudge 不死循环、路径解析、回落、状态映射、检查失败 fail open）+ smoke 6/6；py_compile 通过；YAML 校验通过。模型下载和 14B 真跑本地验不了（本机 7 GB 内存装不下），以 #8 实跑为准。 watch 项：14B 生成约 7B 一半速度（~2 tok/s），4096 token 单回复约 34 分钟，流式下按 chunk 计时应无碍，日志里看；磁盘：9 GB 模型 + llama.cpp + upstream 克隆，Free-disk 步骤先清空间，应够用。
+
+## Step 9 — 本地路线已死，改走 Groq（2026-12-11）
+
+- dev-run #8 重跑（run 48035586630，2026-12-10 09:10–15:10 CST）被 6 小时 job 上限取消，无分数。结果包 2026-12-10 22:13 经 Windows B 下载（SHA256 c7151b01… 已验），里面**没有** trajectory / final_message / results.json（第 10 步被跳过，kit artifacts 没导出）；result.json：0 完成、1 个 trial 还在跑。llama-server.log 是铁证：14B 生成 2.37 tok/s 开局，随上下文涨到 ~13k token 掉到 0.73 tok/s；prompt 处理 ~9 tok/s，每轮重读 10–13k token 对话要 15–50 分钟；6 小时约 15 次请求，最后一次（task 4926）生成到 2648 token 时被掐断——agent 连一个完整 turn-cycle 都没走完。结论：**本地 CPU 推理做不了这题**——7B 够快但太笨（0 字节 zip），14B 聪明点但慢 ~10 倍；换更小 -c 或更小模型都救不了速度差。
+- 大哥 2026-12-11 在主聊天点了“走 Groq 继续”：PLE 改走 Groq 托管模型。
+
+### Groq 免费层（2026-11-30 从 Groq 官方文档读到，多来源一致）
+
+- OpenAI 兼容接口 `https://api.groq.com/openai/v1`，免费聊天模型只有 3 个：`openai/gpt-oss-120b`、`openai/gpt-oss-20b`、`qwen/qwen3.8-27b`（llama-3.3-70b / qwen3-32b 已在 2026 年 7–8 月下线，不要用）。每个模型：30 RPM / 1,000 RPD / 8,000 TPM / 200,000 TPD（按组织计，不是按 key），不用绑卡。
+- gpt-oss-120b：131K 上下文，约 500 tok/s，支持工具调用和 reasoning_effort；Groq 自动做 prompt caching，cached token 不计入限速。
+- **报告中的变化（2026-12-08 从 Groq 限速页读到，待 key 到位后在 console Limits 页再核实）**：2026-12-14 起免费层降为 10 RPM / 100 RPD，token 上限不变（8K TPM、200K TPD）。PLE 截止 2027-01-06，大部分剩余时间都在降额后；一轮 dev run 约 15–30 次请求，100 RPD 够用，token 才是紧的。
+
+### Token 预算（一轮完整 dev run，拿 #8 的实测数算）
+
+- #8 重跑约 15 次请求，prompt 从 2.4k 涨到 13k token，合计输入约 120k token；输出按每轮 4096 cap 算最多约 61k；总计约 130–190k token，对 200k/天 的上限**很紧但能装下**。
+- 缓存是余量：每轮 prompt 的大部分前缀和上一轮重复，Groq 自动缓存后不计入 TPM/TPD，实际计费输入预计只有 20–45k；即使零缓存，181k 也还在 200k 内。超过 15 轮的长跑、或一天跑两轮，就会撞 200k 上限——撞了会 429 到 UTC 午夜，harness 会一直重试到任务超时。
+- TPM：8K/分钟。13k token 的 prompt（无缓存时）一次就超 8K，必吃 429；三层重试（代理 3 次 + OpenAI 客户端 5 次 + harness 循环按 Retry-After）+ 1–2 分钟窗口滚动后能过去。
+- 备用：额度按模型分，gpt-oss-120b 当天用完可切 qwen3.8-27b 拿另一份 200k/天（只写进文档，未实现切换逻辑）。
+
+### 改动（本地待传）
+
+- **新增 `groq_proxy.py`**（纯标准库，无新依赖）：监听 127.0.0.1:8080，把 kit 发来的任何 model 名（`gpt-oss-120b`、judge 的 `gpt-oss-120b-judge`）都改写成 `openai/gpt-oss-120b`，转发到 `https://api.groq.com/openai/v1/chat/completions`，用 `Authorization: Bearer $GROQ_API_KEY`，SSE 流式原样透传。429 时读 Retry-After 重试最多 3 次，耗尽后把 429 原样交给上层（OpenAI 客户端 + harness 再重试）。`/v1/models` 本地回答（不花 token）。key 从不打印、请求体从不记日志；无 key 时启动即报错。
+- **`.github/workflows/dev-run.yml` 重写**：删掉 llama.cpp + 9GB 模型下载、llama-server 启动、`model_repo`/`model_file` 输入；换成启动 groq_proxy.py（`GROQ_API_KEY` 从 GitHub Secret 取，缺失时立即失败），`/v1/models` 探活（1 分钟内）；探活改成 harness 形状请求走代理（max_completion_tokens 4096 以省 token，429 按 Retry-After 重试 5 分钟）；跑任务步骤的 env 文件仍是 `MODEL_PROXY_URL=http://localhost:8080` + `MODEL_PROXY_KEY=dummy-local-key`（kit 要求有值，代理忽略本地鉴权）；上传改带 groq-proxy.log。任务仍是 wind-diaphragm-shear；submission.yaml 的 google-cloud 配置没动；HF_TOKEN 用法没动；没花钱。
+- **`harness.py`**：429 按 Retry-After 退避（固定 waits 是下限，Retry-After 更长时取更长的，上限 300s；固定 waits 耗尽后最多再补 8 次 Retry-After 驱动的重试，防死循环）；每次模型调用后记 usage 日志（本轮 +/− token 与累计总量），累计到 150k 时警告接近 200k/天上限。MAX_OUTPUT_TOKENS 4096 和 prompt 预算 10000 不变——现在这两道闸是额度生命线。
+- **测试**：新增 `tests/test_groq_proxy.py` 10/10（model 改写、judge 后缀改写、SSE 透传顺序、429 重试后成功、429 耗尽返回 429、/v1/models 本地回答、未知路径 404、非法 JSON 400、Retry-After 解析）；`tests/test_harness_guards.py` 17/17（新增 Retry-After 解析 ×2、usage 累计日志、429 重试）；smoke 6/6（新增 groq_proxy.py 进必备文件 + 版权头检查）。py_compile 全过；YAML 校验通过。
+- **端到端实测（/tmp/groq_e2e_check.py，假 Groq 上游，无真 key）**：先 429（Retry-After: 1）再 200，代理 1 秒后重试成功；harness 形状请求（reasoning_effort=high、max_completion_tokens=4096、tools=[bash]、stream + include_usage）原样到达上游，model 已改写，SSE 里的 bash tool call 完整回到客户端。
+
+### 没完成（等 key）
+
+- **API key 还没有**：大哥需在 console.groq.com 免费注册、建 key；key 存好后以 GitHub Secret `GROQ_API_KEY` 加到 ple-harness 仓库（走 Windows B 浏览器）。
+- key 到位后的顺序：① 小测试——不跑任务，先手动触发一次 dev-run 让探活步验证“调用通 + 返回 bash tool call”（探活失败则立即停，不浪费额度）；② 探活通过后再触发 dev-run #9 跑 wind-diaphragm-shear 全题；③ 看结果包里的 usage 日志核对实际 token 花费，再决定一天能跑几轮。
+- 待传文件：groq_proxy.py、harness.py、.github/workflows/dev-run.yml、tests/test_groq_proxy.py、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md、README.md。
