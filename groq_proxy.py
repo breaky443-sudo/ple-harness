@@ -17,7 +17,9 @@
 The kit reaches a google-cloud model through MODEL_PROXY_URL /
 MODEL_PROXY_KEY and sends model="gpt-oss-120b" (the judge, when used, is
 "gpt-oss-120b-judge"). Groq needs model="openai/gpt-oss-120b" and its own
-API key, so this tiny stdlib-only proxy listens on localhost:8080, rewrites
+API key, so this tiny stdlib-only proxy listens on port 8080 (127.0.0.1
+by default; GROQ_PROXY_HOST=0.0.0.0 in the dev-run workflow, where the
+containerised harness reaches it via host.docker.internal), rewrites
 the model field of every chat-completions request, and forwards it to
 https://api.groq.com/openai/v1/chat/completions with the Groq key.
 
@@ -291,6 +293,12 @@ def main() -> int:
             "console.groq.com and set it as the GROQ_API_KEY secret.\n"
         )
         return 1
+    # Default loopback for local use. When the caller runs in a container
+    # (the dev-run workflow), GROQ_PROXY_HOST must be 0.0.0.0: the kit
+    # rewrites MODEL_PROXY_URL's localhost to host.docker.internal, which
+    # resolves to the host bridge IP, and a 127.0.0.1 listener never sees
+    # those connections (dev-run #9: "could not connect to
+    # host.docker.internal:8080", zero agent calls reached the proxy).
     host = os.environ.get("GROQ_PROXY_HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8080"))
     model = os.environ.get("GROQ_MODEL", DEFAULT_MODEL)

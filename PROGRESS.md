@@ -374,3 +374,12 @@ PASS in 0.58s
 - **API key 还没有**：大哥需在 console.groq.com 免费注册、建 key；key 存好后以 GitHub Secret `GROQ_API_KEY` 加到 ple-harness 仓库（走 Windows B 浏览器）。
 - key 到位后的顺序：① 小测试——不跑任务，先手动触发一次 dev-run 让探活步验证“调用通 + 返回 bash tool call”（探活失败则立即停，不浪费额度）；② 探活通过后再触发 dev-run #9 跑 wind-diaphragm-shear 全题；③ 看结果包里的 usage 日志核对实际 token 花费，再决定一天能跑几轮。
 - 待传文件：groq_proxy.py、harness.py、.github/workflows/dev-run.yml、tests/test_groq_proxy.py、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md、README.md。
+
+## Step 10 — dev-run #9 结果与绑定修复（2026-12-11）
+
+- key 到位：大哥在 console.groq.com 注册，Windows B 浏览器建 key `ple-harness-dev` 并存为仓库 Secret `GROQ_API_KEY`（值从未进聊天/记忆）。Limits 页实测：gpt-oss-120b 30 RPM / 1K RPD / 8K TPM / 200K TPD，**页面上没有 12-14 降额提示**（降额报告未证实，12-14 后再看）。
+- **dev-run #9（run 48733459695，2026-12-11 15:05 CST 触发，23m37s，conclusion=failure，score 0.0）**：探活 1 秒通过（Groq 返回 bash tool call，速度问题确认解决），但「Run one dev task」红。kit 重试 3 次（attempt1/2/3）全灭，results.json：`not started: your harness exited before its model produced any output`，tokens=null；exception/serve.log 三次同一错：`could not connect to host.docker.internal:8080`。groq-proxy.log 只有监听 + /v1/models + 探活那一次 POST——**agent 的模型调用一次都没到达代理**。
+- **根因**：groq_proxy.py 默认绑 127.0.0.1:8080；harness 在容器里，kit 把 MODEL_PROXY_URL 的 localhost 改写成 host.docker.internal（解析到宿主机网桥 IP），回环监听接不到。旧 workflow 的 llama-server 是 `--host 0.0.0.0`（89de748 版 dev-run.yml 有注释），改 Groq 时这个细节丢了。好消息：Groq 额度几乎没花（就探活 1 次请求），修好直接重跑。
+- **修复**：workflow 启动代理时 `GROQ_PROXY_HOST=0.0.0.0`（本地默认仍 127.0.0.1）；两处留注释说明为什么。顺手核过其余 localhost 假设：探活/健康检查在宿主机跑，127.0.0.1 没问题；MODEL_PROXY_URL=http://localhost:8080 必须保留（kit 靠它改写）。harness 的 5/15/30/60/120 秒重试是连不上时的节奏，429 走 Retry-After 逻辑，未动。
+- **测试**：test_groq_proxy.py 新增 BindTests（0.0.0.0 能从非回环地址连上、127.0.0.1 拒绝非回环连接——#9 的回归测试）。
+- 下一步：文件传仓库后触发 dev-run #10。
