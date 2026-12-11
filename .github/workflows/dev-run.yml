@@ -1,65 +1,56 @@
-# Kaggle PLE — run one dev-set task on GitHub Actions with a free local model.
+# Kaggle PLE — run one dev-set task on GitHub Actions with Groq.
 #
-# Why this exists: the entry declares model_api: google-cloud/gpt-oss-120b
-# (the sponsored Stage 2 model), but for local dev runs the kit reaches a
-# google-cloud model through MODEL_PROXY_URL / MODEL_PROXY_KEY. The kit does
-# NOT check the proxy's model name, so MODEL_PROXY_URL can point at any
-# OpenAI-compatible server that answers /v1/chat/completions with tool calls.
-# Here that server is llama.cpp serving Qwen2.5-14B-Instruct (Q4_K_M, free
-# weights from Hugging Face) under the alias gpt-oss-120b, so the harness
-# (which sends model="gpt-oss-120b") talks to it unchanged. submission.yaml
-# is NOT modified: the google-cloud config stays exactly as committed.
+# Dev-run #9 switches the model from local llama.cpp to Groq's hosted
+# openai/gpt-oss-120b. The local route is dead: 7B is fast enough but too
+# weak (#7 wrote a 0-byte submission.zip, score 0.000), and 14B on the free
+# runner generates 2.37 -> 0.73 tok/s as context grows, so #8's re-run
+# spent 6 hours on ~15 agent turns and was killed by the job limit with
+# the last turn still generating (run 48035586630; llama-server.log in the
+# downloaded artifact is the evidence). Groq runs the same 120B-class
+# model at ~500 tok/s, so a full dev run takes minutes of model time.
 #
-# Dev-run #7 (2026-12-08) proved the 7B model is too weak for this task:
-# it used the tools but wrote a 0-byte submission.zip (`touch`, then
-# `zip -r` of the folder containing the zip itself) and gave up in prose.
-# Dev-run #8 switches to Qwen2.5-14B-Instruct Q4_K_M -- the largest model
-# that fits the free runner (see memory note below).
+# Why this works with no kit change: the entry declares model_api:
+# google-cloud/gpt-oss-120b, and for local runs the kit reaches a
+# google-cloud model only through MODEL_PROXY_URL / MODEL_PROXY_KEY. The
+# kit does NOT check the proxy's model name, so MODEL_PROXY_URL can point
+# at any OpenAI-compatible server that answers /v1/chat/completions with
+# tool calls. Here that server is groq_proxy.py on localhost:8080, which
+# rewrites the model the kit sends ("gpt-oss-120b", judge:
+# "gpt-oss-120b-judge") to Groq's "openai/gpt-oss-120b" and forwards with
+# GROQ_API_KEY. submission.yaml is NOT modified: the google-cloud config
+# stays exactly as committed.
 #
-# Q4_K_M is SPLIT into three files -- there is no single-file
-# qwen2.5-14b-instruct-q4_k_m.gguf (dev-run #2 404'd on the 7B single
-# file the same way):
-#   qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf  3,991,999,872 bytes
-#   qwen2.5-14b-instruct-q4_k_m-00002-of-00003.gguf  3,989,373,504 bytes
-#   qwen2.5-14b-instruct-q4_k_m-00003-of-00003.gguf  1,006,737,120 bytes
-# (verified against the HF API file listing 2026-12-08; total ~8.99 GB).
-# All shards are downloaded into the same directory and llama-server is
-# pointed at shard 1 with -m; llama.cpp discovers and loads the rest
-# automatically. The download loop derives every shard from shard 1's
-# name, so it works for 2- and 3-shard files alike.
+# Groq free tier (read from Groq's docs 2026-11-30): each free model gets
+# 30 RPM / 1,000 RPD / 8,000 TPM / 200,000 TPD per organisation, no card
+# needed. A report dated 2026-12-08 says from 2026-12-14 this drops to
+# 10 RPM / 100 RPD with the token caps unchanged -- re-verify on the
+# console Limits page once the key exists. Only three chat models are free
+# (openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b); the Llama
+# 70B / Qwen 32B models were shut down in 2026, do not use them.
 #
-# Memory (GitHub ubuntu-latest: 4 vCPU / 16 GB): weights 8.99 GB + KV
-# cache. Qwen2.5-14B has 48 layers x 8 KV heads x 128 dim, so q8 KV is
-# 98,304 bytes/token: -c 32768 would need 3.22 GB (12.2 GB before the
-# serve container, Docker and the OS -- too tight), so -c is 16384
-# (KV 1.61 GB, model+KV ~10.6 GB, ~5 GB headroom). 16k still fits the
-# harness's 10k-token prompt budget + 4096-token output cap (14k).
-# The 7B setup ran -c 32768 comfortably (4.68 GB weights + 1.88 GB KV).
+# Token budget for one full dev run (from run #8's llama-server.log):
+# ~15 requests, prompts 2.4k -> 13k tokens, ~120k input tokens total
+# without caching; output is capped at 4096 tokens/turn by the harness,
+# so at most ~61k output. That is 130-190k tokens against the 200k/day
+# cap -- tight, but Groq's automatic prompt caching means the repeated
+# prefix of each turn does not count toward TPM/TPD, which is the margin.
+# A 13k-token prompt exceeds the 8k TPM, so 429s are expected on late
+# turns: the proxy retries them (Retry-After, max 3), the OpenAI client
+# retries 5 more times, and harness.solve() retries again honouring
+# Retry-After. The harness logs a running token total and warns at 150k.
+# If gpt-oss-120b's daily cap is hit, qwen/qwen3.8-27b has its own
+# 200k/day budget (per-model limits) -- a future fallback, not wired up.
 #
-# dev-run #3 failed on a readiness race: /v1/models answers HTTP 503
-# {"error": "Loading model"} while the weights are still loading, and
-# plain curl exits 0 on a 503, so step 7 printed "model server up after
-# 5s" and the step 8 probe then failed with 503. Step 7 now waits until
-# the model id actually appears in the /v1/models list (10 min), and
-# the probe retries 503s for up to 5 min.
-#
-# dev-run #4 failed on the same step for the opposite reason: the server
-# is started with --api-key dummy-local-key, but the readiness poll curl
-# sent no Authorization header, so every poll got HTTP 401 Invalid API
-# Key and the step ran out its 10 min — while the model had long since
-# loaded ("server is ready to serve" in llama-server.log). The poll (and
-# the final models curl) now send the same key as a Bearer token; the key
-# lives in one shell variable in the step so it can't drift apart again.
-#
-# Cost: $0. Public repo, free runner (4 vCPU / 16 GB), free HF weights,
-# HF_TOKEN is the repo secret (read-only token for the gated dev dataset).
-# The token is written into an env file inside the job only and never printed.
+# Cost: $0. Public repo, free runner, free Groq key. GROQ_API_KEY is the
+# repo secret (free GroqCloud key, console.groq.com); HF_TOKEN is the repo
+# secret (read-only token for the gated dev dataset). Both are written
+# into env files / process env inside the job only and never printed.
 #
 # Pick a `checks` task (no LLM judge needed) for the first run:
 # wind-diaphragm-shear is a pure calculation task, no world images, no judge.
-# Judge tasks (rubric / checks-judge) would also call this same server as
-# the judge via MODEL_PROXY_URL with model <name>-judge, which llama-server
-# answers with the same model.
+# Judge tasks (rubric / checks-judge) would also call this same proxy as
+# the judge via MODEL_PROXY_URL with model <name>-judge, which the proxy
+# rewrites to the same Groq model.
 #
 # dev-run #5 failed in 1s at step 9: eval/run.py refuses an --out inside
 # the submission ("--out .../runs/dev-... is inside the submission ...;
@@ -70,10 +61,11 @@
 # submission's (now populated) artifacts/.
 #
 # Limits to know: one task at a time (default_trials floors at 1 on a 4-CPU
-# runner); the harness may take hours on CPU inference; job timeout is 360
-# min (GitHub max). Results land in $RUNNER_TEMP/runs/ and artifacts/ and are uploaded
-# as workflow artifacts; artifacts/ must still be committed to the repo
-# (from the downloaded workflow artifact) before submission.
+# runner); the harness may take minutes on Groq instead of hours, but the
+# job timeout stays 360 min (GitHub max) as a safety net. Results land in
+# $RUNNER_TEMP/runs/ and artifacts/ and are uploaded as workflow artifacts;
+# artifacts/ must still be committed to the repo (from the downloaded
+# workflow artifact) before submission.
 name: dev-run
 on:
   workflow_dispatch: # manual trigger only; never runs on push
@@ -83,23 +75,11 @@ on:
         default: wind-diaphragm-shear
         required: true
         type: string
-      model_repo:
-        description: "Hugging Face repo holding the GGUF shards (org/name)"
-        default: Qwen/Qwen2.5-14B-Instruct-GGUF
-        required: false
-        type: string
-      model_file:
-        description: "First GGUF shard in the repo above (other shards are derived by name)"
-        default: qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf
-        required: false
-        type: string
 
 jobs:
   dev-run:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    env:
-      LLAMA_VERSION: b13024
     steps:
       - uses: actions/checkout@v4
 
@@ -117,134 +97,49 @@ jobs:
       - name: Clone PLE kit (read-only reference)
         run: git clone --depth 1 https://github.com/google-research/ple upstream-ple
 
-      - name: Download llama.cpp + model weights
+      - name: Start Groq proxy (model openai/gpt-oss-120b)
         run: |
-          mkdir -p "$RUNNER_TEMP/llama" "$RUNNER_TEMP/model"
-          curl -fsSL -o "$RUNNER_TEMP/llama.tar.gz" \
-            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VERSION}/llama-${LLAMA_VERSION}-bin-ubuntu-x64.tar.gz"
-          tar xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/llama"
-          if [ ! -x "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server" ]; then
-            echo "ERROR: llama-server missing or not executable after extraction"
-            ls -la "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/" || true
+          # groq_proxy.py listens on 127.0.0.1:8080 and rewrites whatever
+          # model name the kit sends to Groq's openai/gpt-oss-120b. The
+          # Groq key comes from the repo secret GROQ_API_KEY (free
+          # GroqCloud key, console.groq.com). GitHub masks secret values
+          # in logs -- never echo it, and the proxy never prints it.
+          if [ -z "${{ secrets.GROQ_API_KEY }}" ]; then
+            echo "ERROR: GROQ_API_KEY secret is not set on this repo"
+            echo "(Settings > Secrets and variables > Actions > New repository secret)"
             exit 1
           fi
-          echo "llama-server OK"
-          # Download the model weights. Q4_K_M is split into several
-          # shards (see header comment); all go into the same directory
-          # and llama-server is pointed at shard 1, which loads the rest
-          # automatically. --fail makes HTTP errors fail the step instead
-          # of silently saving an error page: dev-run #1 saved a 15-byte
-          # file and the step still passed, then llama-server could not
-          # start on it; dev-run #2 404'd on the nonexistent single-file
-          # URL. Each file is validated (minimum size + GGUF magic bytes),
-          # retried up to 3 times, and the first 200 bytes are dumped on
-          # failure so a bad download is visible in the log. The shard
-          # count is parsed from shard 1's name (-00001-of-0000N), so the
-          # loop works for 2- and 3-shard files alike.
-          MODEL_REPO="${{ inputs.model_repo }}"
-          MODEL_FILE="${{ inputs.model_file }}"
-          download_gguf() {
-            local file="$1" dest="$2" min_bytes="$3"
-            local attempt size magic
-            for attempt in 1 2 3; do
-              echo "download $file attempt $attempt/3"
-              if curl -fsSL -o "$dest" \
-                "https://huggingface.co/$MODEL_REPO/resolve/main/$file"; then
-                size=$(stat -c%s "$dest")
-                magic=$(head -c 4 "$dest")
-                echo "downloaded $size bytes"
-                if [ "$size" -ge "$min_bytes" ] && [ "$magic" = "GGUF" ]; then
-                  echo "OK: $file ($size bytes, GGUF magic)"
-                  return 0
-                fi
-                echo "ERROR: $file failed validation (size $size, min $min_bytes, magic '$magic')"
-              else
-                echo "ERROR: curl failed (exit $?)"
-              fi
-              echo "--- first 200 bytes of downloaded file ---"
-              head -c 200 "$dest" 2>/dev/null || true
-              echo
-              if [ "$attempt" = "3" ]; then
-                echo "ERROR: $file download failed after 3 attempts"
-                return 1
-              fi
-              sleep 30
-            done
-          }
-          SHARD_TOTAL=$(echo "$MODEL_FILE" | sed -n 's/.*-00001-of-0*\([0-9][0-9]*\)\.gguf/\1/p')
-          if [ -z "$SHARD_TOTAL" ]; then
-            echo "ERROR: cannot parse shard count from $MODEL_FILE (expected -00001-of-0000N.gguf)"
-            exit 1
-          fi
-          echo "model has $SHARD_TOTAL shard(s)"
-          for i in $(seq 1 "$SHARD_TOTAL"); do
-            SHARD=$(printf "%s" "$MODEL_FILE" | sed "s/00001-of-0*${SHARD_TOTAL}/$(printf '%05d' "$i")-of-$(printf '%05d' "$SHARD_TOTAL")/")
-            # Shard 1 is ~4 GB; later shards are >= ~1 GB (14B shard 3).
-            if [ "$i" = "1" ]; then MIN_BYTES=3000000000; else MIN_BYTES=500000000; fi
-            download_gguf "$SHARD" "$RUNNER_TEMP/model/$SHARD" "$MIN_BYTES" || exit 1
-          done
-          ls -la "$RUNNER_TEMP/model/"
-
-      - name: Start local model server (alias gpt-oss-120b)
-        run: |
-          # Serves on 0.0.0.0 so the serve container can reach it as
-          # host.docker.internal. 16k context with q8 KV cache: 14B
-          # weights are 8.99 GB and q8 KV is 98,304 bytes/token, so
-          # model+KV is ~10.6 GB on the 16 GB runner (see header note);
-          # -c 32768 would need 12.2 GB before the serve stack and is
-          # too tight. -m points at shard 1; llama.cpp loads the other
-          # shards from the same directory automatically.
-          # The server requires an API key on every /v1 call, so the same
-          # key is used for the launch AND for every curl below (dev-run
-          # #4: the poll sent no Authorization header, got 401 every time,
-          # and timed out after 10 min while the model was already loaded).
-          API_KEY="dummy-local-key"
-          "$RUNNER_TEMP/llama/llama-${LLAMA_VERSION}/llama-server" \
-            -m "$RUNNER_TEMP/model/${{ inputs.model_file }}" \
-            --host 0.0.0.0 --port 8080 \
-            --alias gpt-oss-120b \
-            --api-key "$API_KEY" \
-            -c 16384 -ctk q8_0 -ctv q8_0 -t 4 -np 1 \
-            > "$RUNNER_TEMP/llama-server.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/llama-server.pid"
-          # Readiness = the model is actually loaded, not just the port
-          # answering. /v1/models returns HTTP 503 {"error": "Loading
-          # model"} while the weights are still loading (dev-run #3: the
-          # old check used plain curl, which exits 0 on a 503, so it
-          # printed "model server up after 5s" and the probe then failed
-          # with 503). Poll until the model list contains gpt-oss-120b;
-          # loading 8.99 GB on 4 vCPU can take minutes, so allow 15 min,
-          # polling every 10s and printing each response status.
+          export GROQ_API_KEY="${{ secrets.GROQ_API_KEY }}"
+          nohup python3 groq_proxy.py > "$RUNNER_TEMP/groq-proxy.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/groq-proxy.pid"
+          # Readiness = the proxy answers /v1/models locally (no Groq
+          # call, no tokens spent). Poll up to 1 minute.
           up=0
-          last_code="none"
-          for i in $(seq 1 90); do
-            code=$(curl -s -H "Authorization: Bearer $API_KEY" -o "$RUNNER_TEMP/models.json" -w "%{http_code}" http://127.0.0.1:8080/v1/models || true)
-            last_code="$code"
-            body=$(cat "$RUNNER_TEMP/models.json" 2>/dev/null || true)
-            echo "poll $i/90 after $((i * 10))s: HTTP $code: ${body:0:200}"
-            if [ "$code" = "200" ] && grep -qE '"id": ?"gpt-oss-120b"' "$RUNNER_TEMP/models.json"; then
-              echo "model server up after $((i * 10))s: gpt-oss-120b loaded"
+          for i in $(seq 1 20); do
+            code=$(curl -s -o "$RUNNER_TEMP/models.json" -w "%{http_code}" http://127.0.0.1:8080/v1/models || true)
+            if [ "$code" = "200" ] && grep -q "gpt-oss-120b" "$RUNNER_TEMP/models.json"; then
+              echo "groq proxy up after $((i * 3))s"
               up=1
               break
             fi
-            sleep 10
+            sleep 3
           done
           if [ "$up" = "0" ]; then
-            echo "ERROR: readiness check never returned 200 with gpt-oss-120b loaded after 15 minutes (last HTTP status $last_code)"
-            echo "--- llama-server.log ---"
-            cat "$RUNNER_TEMP/llama-server.log" 2>/dev/null || echo "(no log file)"
+            echo "ERROR: groq proxy did not answer /v1/models"
+            cat "$RUNNER_TEMP/groq-proxy.log" 2>/dev/null || echo "(no log file)"
             exit 1
           fi
-          curl -s -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models
+          cat "$RUNNER_TEMP/models.json"
 
       - name: Preflight probe (harness-shaped request, must return a tool call)
         run: |
           # Same shape harness.py sends: model gpt-oss-120b, reasoning_effort
-          # high, max_completion_tokens 32000, tools bash/read_file/write_file.
-          # If the server 400s on any of those fields, fail here, not 3h in.
-          # A 503 means the model is still loading (dev-run #3 race): retry
-          # for up to 5 min instead of failing on the first 503. Any other
-          # error (400, connection failure, no tool call) fails immediately.
+          # high, max_completion_tokens 4096, tools bash/read_file/write_file.
+          # The proxy rewrites the model to openai/gpt-oss-120b and forwards
+          # to Groq; the local Authorization header is ignored by the proxy.
+          # A 429 means the free tier's 8k tokens/min is busy: honour
+          # Retry-After and retry for up to 5 min. Any other error (400,
+          # connection failure, no tool call) fails immediately.
           python3 - <<'EOF'
           import json, sys, time, urllib.request, urllib.error
           body = {
@@ -259,27 +154,31 @@ jobs:
                   "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}],
               "tool_choice": "auto",
               "reasoning_effort": "high",
-              "max_completion_tokens": 32000,
+              "max_completion_tokens": 4096,
           }
           req = urllib.request.Request(
               "http://127.0.0.1:8080/v1/chat/completions",
               data=json.dumps(body).encode(),
               headers={"Content-Type": "application/json", "Authorization": "Bearer dummy-local-key"},
           )
-          deadline = time.time() + 300  # retry 503s for up to 5 minutes
+          deadline = time.time() + 300  # retry 429s for up to 5 minutes
           attempt = 0
           while True:
               attempt += 1
               try:
-                  resp = json.load(urllib.request.urlopen(req, timeout=600))
+                  resp = json.load(urllib.request.urlopen(req, timeout=300))
                   break
               except urllib.error.HTTPError as exc:
-                  # 503 = model still loading (dev-run #3); wait and retry.
-                  # Any other HTTP error fails immediately.
+                  # 429 = Groq rate limit; honour Retry-After when present.
                   print(f"probe attempt {attempt}: HTTP {exc.code}")
-                  if exc.code == 503 and time.time() < deadline:
-                      print("server still loading, retrying in 15s ...")
-                      time.sleep(15)
+                  if exc.code == 429 and time.time() < deadline:
+                      retry_after = exc.headers.get("Retry-After")
+                      try:
+                          wait = min(float(retry_after), 120) if retry_after else 15
+                      except ValueError:
+                          wait = 15
+                      print(f"rate limited, retrying in {wait:.0f}s ...")
+                      time.sleep(wait)
                       continue
                   print("PROBE FAILED:", exc)
                   sys.exit(1)
@@ -291,13 +190,15 @@ jobs:
           if not any(c.get("function", {}).get("name") == "bash" for c in calls):
               print("PROBE FAILED: no bash tool call returned")
               sys.exit(1)
-          print("PROBE OK: server returns bash tool calls")
+          print("PROBE OK: Groq returns bash tool calls")
           EOF
 
       - name: Run one dev task
         run: |
           # HF_TOKEN comes from the repo secret; MODEL_PROXY_URL points at
-          # the local llama-server. Never print the env file.
+          # the local Groq proxy. MODEL_PROXY_KEY is a dummy: the proxy
+          # ignores local auth (it uses GROQ_API_KEY upstream), but the kit
+          # requires the value to be set. Never print the env file.
           # --out MUST be outside the submission: eval/run.py rejects an
           # out dir inside it (dev-run #5 died in 1s on exactly this).
           # The run (results.json, trials, artifacts/) lives under
@@ -335,5 +236,5 @@ jobs:
           path: |
             ${{ runner.temp }}/runs/
             artifacts/
-            ${{ runner.temp }}/llama-server.log
+            ${{ runner.temp }}/groq-proxy.log
           if-no-files-found: warn
