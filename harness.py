@@ -36,9 +36,13 @@ Two model backends
 Guardrails (from DESIGN.md stage B)
 -----------------------------------
 * Compute with code, never by hand; verify each deliverable by reopening it.
-* Tool results are clipped in the middle (20k chars) so one big file cannot
-  blow up the context; when the endpoint reports a full context, the older
-  half of long tool results is cut to 1k chars and the call is retried.
+* Tool results are clipped in the middle (3k chars) so one big file cannot
+  blow up the context; binary files are refused by read_file outright
+  (run #10: the model read an .xlsx template and ~3300 tokens of binary
+  garbage landed in the prompt). When the prompt estimate exceeds
+  ``PROMPT_TOKEN_BUDGET``, old tool results are cut progressively --
+  1k chars, then 400, then a stub, then whole old turns are dropped --
+  until it fits or nothing is left to cut.
 * Transient model failures (429 / 5xx / dropped connection) are retried with
   backoff 5s -> 2m, stopping before the wrap-up deadline. A 400 that is not
   about context is fatal.
@@ -49,29 +53,37 @@ Guardrails (from DESIGN.md stage B)
   non-streaming 7B reply at ~4 tok/s can take longer than that to produce
   its first byte. Streaming also makes the client's 1800 s timeout apply
   per chunk instead of per request.
-* ``MAX_OUTPUT_TOKENS`` caps one reply (default 4096): at ~4 tok/s a
+* ``MAX_OUTPUT_TOKENS`` caps one reply (default 2048): at ~4 tok/s a
   32000-token reply needs 2+ hours and is killed by the 1800 s wall on
   every attempt, then retried from scratch. A reply cut off by the cap is
   continued with a nudge, so capping costs turns, not work. On Groq the
-  cap has a second job: it bounds the output tokens of every turn
-  against the free tier's 200,000 tokens/day.
-* The prompt is kept under ``PROMPT_TOKEN_BUDGET`` (default 10000 tokens,
-  estimated as chars/4) by trimming old tool results, because prompt
-  processing on 4 CPU threads runs at ~8 tok/s and a 13k-token prompt
-  alone would hit the same 1800 s wall before the first token.
+  cap has a second, harder job (see below): it is half of the
+  single-request size ceiling.
+* The prompt is kept under ``PROMPT_TOKEN_BUDGET`` (default 5500 tokens)
+  by trimming old tool results. The pair is sized for Groq's free tier:
+  Groq counts a request as prompt tokens + ``max_completion_tokens``
+  against the 8,000 tokens/min limit, so ONE request over 8,000 is
+  rejected with 413 no matter how long you wait (run #10 died exactly
+  here: prompt ~8700 + cap 4096 = 12806 requested, limit 8000, harness
+  gave up with nothing on disk). 5500 + 2048 = 7548 stays under the
+  ceiling with margin for estimator error. A 413 is not fatal any more:
+  the loop trims harder, shrinks the output cap and retries.
 * The model is now Groq's hosted ``openai/gpt-oss-120b`` (dev-run #9),
   reached through the groq_proxy.py shim on localhost:8080, which
   rewrites the model name the kit sends. Groq runs at ~500 tok/s, so the
   6-hour job limit stops being the binding constraint; the binding
   constraint is the free tier: 8,000 tokens/min and 200,000 tokens/day
   per model (30 RPM / 1,000 RPD until 2026-12-14, reportedly 10 RPM /
-  100 RPD after). A 13k-token prompt exceeds the 8k TPM, so 429s are
-  expected on late turns: the OpenAI client retries them, this loop
-  retries them again honouring Retry-After, and the proxy shim retries
-  them a third time. Groq's automatic prompt caching means the repeated
-  prefix of each turn does not count toward TPM/TPD. Every model call
-  reports token usage through ``session.usage`` and the running total is
-  logged, with a warning at 150k tokens (75% of the daily cap).
+  100 RPD after). Requests under the 8,000 single-request ceiling still
+  share the per-minute window, so 429s are expected when turns come
+  faster than the window drains (run #10 ate two, 26 s and 42 s, and
+  both recovered): the OpenAI client retries them, this loop retries
+  them again honouring Retry-After, and the proxy shim retries them a
+  third time. Prompt caching was expected to absorb the repeated
+  prefix, but run #10 reported cached=0 on every turn, so nothing here
+  relies on it. Every model call reports token usage through
+  ``session.usage`` and the running total is logged, with a warning at
+  150k tokens (75% of the daily cap).
 * A text-only reply is only accepted as the final answer once the model
   has actually called a tool. A model that answers in prose with code
   pasted in its reply (never executed, never graded) gets a nudge
@@ -99,7 +111,13 @@ import ple_bridge
 
 MODEL = os.environ.get("MODEL_NAME", "")
 WRAP_UP_SEC = 240
-RESULT_CHARS = 20_000
+# One tool result enters the context at most this many chars (~860 tokens
+# at the estimator's chars/3.5). Run #10: a single read_file of task.md
+# added ~2000 tokens and the .xlsx template ~3300 more, and the next
+# request died on Groq's single-request ceiling. The task spec is already
+# in the instruction, so clipping a re-read loses little; the model can
+# pull specific ranges with bash (sed/head/grep) when it needs detail.
+RESULT_CHARS = 3_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
 MAX_NUDGES = 3
 # A model that says "done" with a missing/empty/invalid deliverable gets
@@ -109,24 +127,26 @@ MAX_DELIVERABLE_NUDGES = 2
 # deliverable to `/filesystem/.../output/submission.zip`".
 DELIVERABLE_RE = re.compile(r"(/[^\s\"'`]+?\.zip)")
 CUT_KEEP = 1_000
-# One reply is capped at 4096 tokens: at ~4 tok/s on 4 CPU threads a
-# 32000-token reply needs 2+ hours, but the egress proxy and the client
-# both kill a request after 1800 s, so the long reply never arrives and the
-# identical request is retried from scratch (run #6 burned 7 x 30 min this
-# way). A reply cut off by the cap is continued with a nudge.
-# On Groq (dev-run #9) the cap has a second job: it bounds the output
-# tokens of every turn against the free tier's 200,000 tokens/day, and a
-# 4096-token reply at ~500 tok/s takes seconds, not half an hour.
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "4096"))
-# Prompt processing runs at ~8 tok/s on the same hardware, so a prompt over
-# ~13k tokens alone would hit the 1800 s wall before the first token is
-# generated. Keep prompts under this budget (chars/4 estimate) by trimming
-# old tool results; the trim only touches tool messages, never system/user.
-# On Groq (dev-run #9) the budget has a second job: the free tier allows
-# 8,000 tokens/min, so a prompt over ~13k tokens is a 429 even before the
-# model starts -- and the smaller the uncached tail, the more of each turn
-# Groq's automatic prompt cache absorbs (cached tokens do not count).
-PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "10000"))
+# Groq free-tier request sizing (run #10). Groq counts a request as
+# prompt tokens + max_completion_tokens against the 8,000 tokens/min
+# limit, so a single request over 8,000 is rejected with 413 and waiting
+# never helps -- unlike a 429, which is the per-minute window and drains.
+# Run #10: prompt ~8700 + cap 4096 = 12806 requested, limit 8000, dead.
+# The pair below sums to 7548, under the ceiling with margin for
+# estimator error. Prompt gets the larger share because it accumulates
+# (system + instruction + tools alone are ~3100 estimated tokens before
+# any tool result); output is per-turn and a reply cut by the cap is
+# continued with a nudge. gpt-oss-120b is a reasoning model and its
+# reasoning tokens count as output, so the cap cannot go much lower:
+# run #10 averaged ~310 output tokens on exploration turns, and a
+# code-writing turn needs several times that.
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "2048"))
+PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "5500"))
+# A 413 means the estimate was wrong or fixed costs alone are too big:
+# trim harder, shrink the output cap and retry this many times before
+# giving up. Bounded so a hopeless request cannot loop forever.
+MAX_SHRINK_RETRIES = 4
+MIN_OUTPUT_TOKENS = 512
 # Warn when the run's token total reaches this many tokens: the Groq free
 # tier caps at 200,000 tokens/day per model, and a run that crosses it
 # mid-task gets 429s until the cap resets at midnight UTC.
@@ -149,8 +169,8 @@ def _retry_after_seconds(exc: BaseException) -> float | None:
     (``exc.response.headers``); httpx headers are case-insensitive. An
     HTTP-date value is not parsed -- the caller falls back to its fixed
     waits instead. Groq's TPM 429s carry a Retry-After in seconds, and
-    honouring it beats guessing: a 13k-token prompt needs ~2 minutes of
-    the 8k/min window before it can be sent again.
+    honouring it beats guessing: a near-ceiling request needs most of a
+    minute of the 8k/min window before it can be sent again.
     """
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
@@ -173,6 +193,10 @@ SYSTEM = (
     "You are an expert engineer working on a task in a Linux container with "
     "no internet access. Your tools act inside that container and bash starts "
     "in {workdir}. Read the task and every file it points to before you start. "
+    "read_file only returns text: for spreadsheets, drawings, PDFs and other "
+    "binary files use bash with Python instead (openpyxl for .xlsx, ezdxf "
+    "for .dxf) and print a compact summary -- never dump a whole file into "
+    "the conversation, tool output is clipped and context is scarce. "
     "Do all arithmetic by running code, never in your head. Write each "
     "deliverable exactly where and in the format the task asks for, then open "
     "it again and check it against the task. "
@@ -209,7 +233,12 @@ TOOLS = [
         "Run a bash command (120 s limit) and return its exit code and output.",
         command="string",
     ),
-    _tool("read_file", "Read a text file.", path="string"),
+    _tool(
+        "read_file",
+        "Read a text file (clipped to 3000 chars). Binary files such as "
+        ".xlsx/.dxf/.pdf are refused: inspect those with bash + Python.",
+        path="string",
+    ),
     _tool(
         "write_file",
         "Create or overwrite a file; parent folders are created.",
@@ -220,13 +249,90 @@ TOOLS = [
 
 
 def clip(text: str) -> str:
-    """Cut the middle out of a long tool result so the context survives it."""
+    """Cut the middle out of a long tool result so the context survives it.
+
+    Head-heavy (2/3 head, 1/3 tail): the start of a spec or listing
+    carries the structure, the tail carries the last lines of a log.
+    """
     if len(text) <= RESULT_CHARS:
         return text
-    half = RESULT_CHARS // 2
+    head = RESULT_CHARS * 2 // 3
+    tail = RESULT_CHARS - head
     return (
-        f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut ...]\n"
-        f"{text[-half:]}"
+        f"{text[:head]}\n[... {len(text) - RESULT_CHARS} characters cut; "
+        f"pull specific ranges with bash (sed/head/grep) if needed ...]\n"
+        f"{text[-tail:]}"
+    )
+
+
+# Binary formats read_file must never dump into the context (run #10: an
+# .xlsx template read as text cost ~3300 tokens of garbage and the next
+# request died on Groq's 8,000 single-request ceiling). Extension first,
+# content sniff second -- a renamed binary is still binary.
+BINARY_EXTS = frozenset(
+    ".xlsx .xls .xlsm .docx .pptx .pdf .dxf .dwg .png .jpg .jpeg .gif "
+    ".bmp .tif .tiff .webp .zip .gz .tar .7z .rar .bin .exe .dll .so "
+    ".dylib .pyc .npy .npz .parquet .feather .h5 .hdf5 .mat .stl .step "
+    ".stp .iges .igs .ifc .rvt .skp".split()
+)
+_BINARY_HINTS = {
+    ".xlsx": "openpyxl (load_workbook, print sheet names, dimensions and a few rows)",
+    ".xls": "openpyxl or xlrd (print sheet names, dimensions and a few rows)",
+    ".xlsm": "openpyxl (load_workbook, print sheet names, dimensions and a few rows)",
+    ".dxf": "ezdxf (print layers, entity counts and the entities you need)",
+    ".pdf": "PyPDF2 or pdfplumber if installed (extract text, print the pages you need)",
+    ".png": "PIL (print size/mode only; you cannot view the image)",
+    ".jpg": "PIL (print size/mode only; you cannot view the image)",
+    ".jpeg": "PIL (print size/mode only; you cannot view the image)",
+}
+
+
+def _looks_binary(data: bytes) -> bool:
+    """True if a byte sample is binary rather than text.
+
+    NUL is decisive. Otherwise count control bytes (tab/newline/CR are
+    text; bytes >= 128 are UTF-8 multibyte and not counted, so Chinese
+    text passes). Real text stays far under the 2% line; the .xlsx dump
+    in run #10 was mostly control bytes.
+    """
+    sample = data[:8192]
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    bad = sum(1 for b in sample if b < 9 or 13 < b < 32 or b == 127)
+    return bad / len(sample) > 0.02
+
+
+def _looks_binary_text(text: str) -> bool:
+    """Same check for already-decoded text (bash output).
+
+    The bridge decodes with replacement, so binary arrives as U+FFFD
+    runs and surviving control characters rather than raw bytes.
+    """
+    sample = text[:8192]
+    if not sample:
+        return False
+    if "\x00" in sample:
+        return True
+    bad = sum(
+        1
+        for ch in sample
+        if ch == "\ufffd" or (ord(ch) < 32 and ch not in "\n\t\r")
+    )
+    return bad / len(sample) > 0.02
+
+
+def _binary_refusal(path: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    hint = _BINARY_HINTS.get(
+        ext, "Python (parse the format, print a compact summary)"
+    )
+    return (
+        f"error: {path} is a binary file ({ext or 'no extension'}); "
+        "read_file only returns text, and dumping binary bytes would "
+        "waste the context. Inspect it with bash + Python instead, "
+        f"using {hint}. Keep printed output under ~100 lines."
     )
 
 
@@ -290,12 +396,15 @@ class OpenAIModel:
         tools: list[dict[str, Any]],
         tool_choice: str,
         timeout: float | None,
+        max_tokens: int | None = None,
     ) -> ModelReply:
         # Streamed: tokens arrive continuously, so neither the egress proxy's
         # 1800 s idle kill nor the client's 1800 s read timeout can fire
         # while the model is still generating (a non-streaming call produces
         # no bytes at all until the whole reply exists). Usage arrives in
-        # the final chunk when include_usage is set.
+        # the final chunk when include_usage is set. max_tokens defaults to
+        # MAX_OUTPUT_TOKENS; the loop shrinks it after a 413 (Groq counts
+        # prompt + max_completion_tokens against its 8,000 ceiling).
         stream = await asyncio.wait_for(
             self._client.chat.completions.create(
                 model=self._model,
@@ -303,7 +412,7 @@ class OpenAIModel:
                 tools=tools,
                 tool_choice=tool_choice,
                 reasoning_effort=self._effort,
-                max_completion_tokens=MAX_OUTPUT_TOKENS,
+                max_completion_tokens=max_tokens or MAX_OUTPUT_TOKENS,
                 stream=True,
                 stream_options={"include_usage": True},
             ),
@@ -386,6 +495,7 @@ class StubModel:
         tools: list[dict[str, Any]],
         tool_choice: str,
         timeout: float | None,
+        max_tokens: int | None = None,
     ) -> ModelReply:
         self._step += 1
         if tool_choice == "none" or self._step >= 3:
@@ -457,9 +567,25 @@ async def run_tool(session: ple_bridge.Session, call: dict[str, Any]) -> str:
     try:
         if name == "bash":
             result = await session.exec(str(args["command"]))
-            return clip(f"exit code {result['exit_code']}\n{result['output']}")
+            output = str(result["output"])
+            if _looks_binary_text(output):
+                # `cat template.xlsx` and friends: binary bytes in the
+                # prompt are pure waste and can push the request over
+                # Groq's single-request ceiling (run #10).
+                return (
+                    f"exit code {result['exit_code']}\n[binary output "
+                    f"suppressed ({len(output)} chars); redirect it to a "
+                    "file and inspect with Python, printing a compact "
+                    "summary instead]"
+                )
+            return clip(f"exit code {result['exit_code']}\n{output}")
         if name == "read_file":
-            data = await session.read_file(str(args["path"]))
+            path = str(args["path"])
+            if os.path.splitext(path)[1].lower() in BINARY_EXTS:
+                return _binary_refusal(path)
+            data = await session.read_file(path)
+            if _looks_binary(data):
+                return _binary_refusal(path)
             return clip(data.decode("utf-8", "replace"))
         if name == "write_file":
             size = await session.write_file(str(args["path"]), str(args["content"]))
@@ -469,40 +595,148 @@ async def run_tool(session: ple_bridge.Session, call: dict[str, Any]) -> str:
         return f"error: {type(exc).__name__}: {exc}"
 
 
+# Prompt-size estimate. chars/4 underestimated run #10's fifth prompt by
+# ~18% (7346 estimated vs ~8710 actual) -- code, tables and paths
+# tokenize denser than prose. chars/3.5 plus per-message overhead plus
+# the tool schemas (sent with every request, counted by Groq) over-
+# estimated run #10's four successful prompts by ~13% in aggregate.
+# Over-estimating is the safe direction: it trims a little early instead
+# of eating a 413.
+CHARS_PER_TOKEN = 3.5
+MESSAGE_TOKEN_OVERHEAD = 8
+TOOLS_TOKEN_OVERHEAD = int(len(json.dumps(TOOLS)) / CHARS_PER_TOKEN) + 16
+
+
 def _estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    """Rough prompt size in tokens (chars/4) for the wall-clock guard."""
-    total = 0
+    """Rough prompt size in tokens, tool schemas included."""
+    chars = 0
     for m in messages:
         content = m.get("content")
         if isinstance(content, str):
-            total += len(content) // 4
+            chars += len(content)
         elif isinstance(content, list):
             for part in content:
                 if isinstance(part, dict):
-                    total += len(str(part.get("text", ""))) // 4
-    return total
+                    chars += len(str(part.get("text", "")))
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            chars += len(str(fn.get("name", ""))) + len(
+                str(fn.get("arguments", ""))
+            )
+    return (
+        int(chars / CHARS_PER_TOKEN)
+        + MESSAGE_TOKEN_OVERHEAD * len(messages)
+        + TOOLS_TOKEN_OVERHEAD
+    )
+
+
+TRIM_NOTE = (
+    "\n[... trimmed to save context; the file is still on disk -- "
+    "re-read only the specific part you need with bash (sed/head/grep), "
+    "do not re-read the whole file]"
+)
+TRIM_STUB = (
+    "[old tool result trimmed to save context; re-run the tool or read "
+    "the specific part you need if it matters]"
+)
 
 
 async def _trim_context(
     session: ple_bridge.Session, messages: list[dict[str, Any]], reason: str = "context full"
 ) -> bool:
-    """Cut the older half of long tool results to 1k chars. Returns False if
-    there is nothing long left to cut, in which case the caller must give up
-    on the model call instead of looping forever."""
+    """One progressive trim pass over old history. Returns False when
+    nothing is left to cut, so the caller can give up instead of looping.
+
+    Passes, mildest first; each call runs the first pass that applies
+    and the budget loop in solve() calls again while still over budget:
+    A. tool results over 2k chars: older half cut to 1k chars;
+    B. tool results over 1k chars: older half cut to 400;
+    C. tool results over 400 chars: older half replaced by a stub, and
+       old assistant text over 1k chars cut to 400;
+    D. drop the oldest assistant+tool turn entirely (never the last
+       one, never system/instruction -- those are not tool/assistant
+       turns and are never touched by any pass).
+    Recent results survive longest because every pass cuts the older
+    half of its candidates first, and the most recent tool result is
+    never a candidate: the model has not seen it yet, and sacrificing
+    output cap (the 413 path) beats blinding the model. System and
+    instruction are never touched.
+    """
+    tool_idx = [
+        n for n, m in enumerate(messages) if m.get("role") == "tool"
+    ]
+    last_tool = tool_idx[-1] if tool_idx else -1
+
+    def _cut(candidates: list[int], keep: int) -> bool:
+        if not candidates:
+            return False
+        for n in candidates[: max(1, len(candidates) // 2)]:
+            messages[n]["content"] = (
+                str(messages[n]["content"])[:keep] + TRIM_NOTE
+            )
+        return True
+
     long = [
         n
-        for n, m in enumerate(messages)
-        if m.get("role") == "tool" and len(str(m.get("content", ""))) > 2 * CUT_KEEP
+        for n in tool_idx
+        if n != last_tool
+        and len(str(messages[n].get("content", ""))) > 2 * CUT_KEEP
     ]
-    if not long:
-        return False
-    for n in long[: max(1, len(long) // 2)]:
-        messages[n]["content"] = (
-            str(messages[n]["content"])[:CUT_KEEP]
-            + "\n[... cut to save context; run the tool again if needed]"
-        )
-    await session.log(f"{reason}: cut {len(long)} old tool results")
-    return True
+    if _cut(long, CUT_KEEP):
+        await session.log(f"{reason}: cut {len(long)} old tool results to {CUT_KEEP} chars")
+        return True
+    medium = [
+        n
+        for n in tool_idx
+        if n != last_tool
+        and len(str(messages[n].get("content", ""))) > CUT_KEEP
+    ]
+    if _cut(medium, 400):
+        await session.log(f"{reason}: cut {len(medium)} old tool results to 400 chars")
+        return True
+    stubbed = False
+    small = [
+        n
+        for n in tool_idx
+        if n != last_tool
+        and len(str(messages[n].get("content", ""))) > 400
+        and messages[n].get("content") != TRIM_STUB
+    ]
+    if small:
+        for n in small[: max(1, len(small) // 2)]:
+            messages[n]["content"] = TRIM_STUB
+        stubbed = True
+    asst = [
+        n
+        for n, m in enumerate(messages[:-1])
+        if m.get("role") == "assistant"
+        and isinstance(m.get("content"), str)
+        and len(m["content"]) > CUT_KEEP
+    ]
+    if _cut(asst, 400):
+        stubbed = True
+    if stubbed:
+        await session.log(f"{reason}: stubbed old tool results / assistant text")
+        return True
+    # Drop the oldest assistant+tool turn, keeping the most recent one:
+    # the model must always see the result of its latest action.
+    groups: list[tuple[int, int]] = []
+    n = 0
+    while n < len(messages):
+        if messages[n].get("role") == "assistant" and messages[n].get("tool_calls"):
+            end = n + 1
+            while end < len(messages) and messages[end].get("role") == "tool":
+                end += 1
+            groups.append((n, end))
+            n = end
+        else:
+            n += 1
+    if len(groups) > 1:
+        start, end = groups[0]
+        del messages[start:end]
+        await session.log(f"{reason}: dropped oldest turn ({end - start} messages)")
+        return True
+    return False
 
 
 def _deliverable_path(session: ple_bridge.Session) -> str:
@@ -594,6 +828,8 @@ async def solve(session: ple_bridge.Session) -> str:
     tool_calls_made = 0
     waits = iter(RETRY_WAITS)
     retry_after_retries = 0
+    shrink_retries = 0
+    output_cap = MAX_OUTPUT_TOKENS
     total_in = total_out = total_cache = 0
     warned_cap = False
     while True:
@@ -608,26 +844,58 @@ async def solve(session: ple_bridge.Session) -> str:
                     "content": "Time is almost up. Stop and reply with your summary.",
                 }
             )
-        # Keep the prompt under budget: at ~8 tok/s prompt processing, an
-        # over-budget prompt alone would hit the 1800 s wall before the
-        # first token is generated, and the identical request would then be
-        # retried forever. Only tool messages are trimmed, never system/user.
+        # Keep the prompt under budget: Groq rejects a single request
+        # whose prompt + max_completion_tokens exceeds 8,000 with 413
+        # (run #10), and waiting never fixes that. Only old tool results
+        # and turns are trimmed, never system/instruction or the latest
+        # tool result.
         while _estimate_tokens(messages) > PROMPT_TOKEN_BUDGET:
             if not await _trim_context(
                 session, messages, "prompt over budget"
             ):
                 break
+        est = _estimate_tokens(messages)
+        await session.log(
+            f"request: prompt est ~{est} tokens + max output "
+            f"{output_cap} = ~{est + output_cap} (Groq ceiling 8000)"
+        )
         try:
             reply = await model.complete(
                 messages,
                 TOOLS,
                 tool_choice="none" if wrap_up else "auto",
                 timeout=None if left is None or wrap_up else max(1.0, left - WRAP_UP_SEC),
+                max_tokens=output_cap,
             )
         except asyncio.TimeoutError:
             continue  # a call still running at wrap-up is stopped; ask again
         except Exception as exc:  # model endpoint errors only (openai.APIError)
             status = getattr(exc, "status_code", None)
+            if status == 413:
+                # Single request over Groq's ceiling: the estimate was
+                # low or fixed costs alone are too big. Waiting is
+                # useless (that is what 429 is for); shrink and retry:
+                # trim toward 80% of the current estimate and cut the
+                # output cap by a quarter. The cap stays shrunk for the
+                # rest of the run -- it is calibration, not a transient.
+                if shrink_retries >= MAX_SHRINK_RETRIES:
+                    raise
+                shrink_retries += 1
+                before = _estimate_tokens(messages)
+                target = int(before * 0.8)
+                while _estimate_tokens(messages) > target:
+                    if not await _trim_context(session, messages, "413 shrink"):
+                        break
+                output_cap = max(
+                    MIN_OUTPUT_TOKENS, int(output_cap * 0.75)
+                )
+                await session.log(
+                    f"413 request too large ({str(exc)[:160]}); prompt "
+                    f"est {before} -> {_estimate_tokens(messages)}, max "
+                    f"output -> {output_cap}; shrink retry "
+                    f"{shrink_retries}/{MAX_SHRINK_RETRIES}"
+                )
+                continue
             if status == 400 and CONTEXT_FULL.search(str(exc)):
                 if await _trim_context(session, messages):
                     continue
@@ -635,11 +903,12 @@ async def solve(session: ple_bridge.Session) -> str:
             wait = next(waits, None)
             if status == 429:
                 # Honour the server's Retry-After when it has one: Groq's
-                # TPM 429s say how long the window needs (a 13k-token
-                # prompt needs ~2 min of the 8k/min window). The OpenAI
-                # client already retried 5 times inside complete(); this
-                # layer retries again, and the fixed waits are the floor,
-                # not the ceiling, when a longer wait is asked for.
+                # TPM 429s say how long the per-minute window needs to
+                # drain (a ~7500-token request needs most of a minute).
+                # The OpenAI client already retried 5 times inside
+                # complete(); this layer retries again, and the fixed
+                # waits are the floor, not the ceiling, when a longer
+                # wait is asked for.
                 retry_after = _retry_after_seconds(exc)
                 if retry_after is not None:
                     if wait is None:
@@ -658,6 +927,7 @@ async def solve(session: ple_bridge.Session) -> str:
             await asyncio.sleep(wait)
             continue
         waits = iter(RETRY_WAITS)
+        shrink_retries = 0
         if reply.usage:
             in_tok = reply.usage.get("input", 0)
             out_tok = reply.usage.get("output", 0)

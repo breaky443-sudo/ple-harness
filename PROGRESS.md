@@ -383,3 +383,18 @@ PASS in 0.58s
 - **修复**：workflow 启动代理时 `GROQ_PROXY_HOST=0.0.0.0`（本地默认仍 127.0.0.1）；两处留注释说明为什么。顺手核过其余 localhost 假设：探活/健康检查在宿主机跑，127.0.0.1 没问题；MODEL_PROXY_URL=http://localhost:8080 必须保留（kit 靠它改写）。harness 的 5/15/30/60/120 秒重试是连不上时的节奏，429 走 Retry-After 逻辑，未动。
 - **测试**：test_groq_proxy.py 新增 BindTests（0.0.0.0 能从非回环地址连上、127.0.0.1 拒绝非回环连接——#9 的回归测试）。
 - 下一步：文件传仓库后触发 dev-run #10。
+
+## Step 11 — dev-run #10 结果与请求体积修复（2026-12-11）
+
+- **dev-run #10（run 48743270015，2026-12-11 16:15–16:24 CST，8m24s，conclusion=failure，score 0.000）**：绑定修复生效——容器（172.19.0.2）连上了代理，**gpt-oss-120b 真正干活了**，4 轮工具调用都很像样（`ls -R` 任务目录 → read_file task.md → `ls templates` → read_file lateral_schedule_template.xlsx）。中间吃过两次 429（代理等 26s、42s 后成功，分钟窗口问题，等能解决）。第 5 次请求被 Groq 以 **413** 拒掉，harness 直接放弃（"the harness gave up"），什么都没留下。usage：4 轮 16331 in / 1238 out，cached 每轮都是 0（prompt caching 没命中，之前"缓存是余量"的假设不成立，不要再依赖）。今天额度还剩约 18 万 token。
+- **413 根因（账算得出来）**：Groq 按 **prompt token + max_completion_tokens** 算单次请求体积，对 8,000 TPM 上限。错误原文：`Request too large for model openai/gpt-oss-120b ... on tokens per minute (TPM): Limit 8000, Requested 12806`。我们 max_completion_tokens=4096，第 5 轮 prompt 约 8700（前四轮累积 5439 + 读 xlsx 二进制垃圾约 3300），8700+4096≈12806，爆了。413 是单次请求本身超限，等多久都没用；429 才是窗口问题。两个帮凶：① 模型用 read_file 读了 .xlsx 二进制，整段垃圾进上下文；② 413 时 harness 直接放弃，没有缩减重试。另外估算器 chars/4 把第 5 轮 prompt 估成 7346，实际 ~8710，低估 18%。
+- **修复（本地提交，待传）**，核心约束：单次请求 prompt + max_completion_tokens ≤ 约 7500：
+  - **参数**：MAX_OUTPUT_TOKENS 4096 → **2048**，PROMPT_TOKEN_BUDGET 10000 → **5500**，合计 7548。prompt 拿大头（累积项；system+instruction+tools 固定成本就约 2900 估算 token）；输出是单轮的，截断有续写 nudge，且 #10 实测平均约 310/轮，2048 给推理（reasoning token 算输出）+ 写代码留了余量。**注意 submission.yaml 的 env 是 evaluator 实际应用的值**，所以 env 里的 MAX_OUTPUT_TOKENS 同步改 2048 并新增 PROMPT_TOKEN_BUDGET 5500（只动 env + 注释，model_api 等身份字段没动）——不改它 harness 默认值改了也白改。
+  - **估算器**：chars/4 → chars/3.5 + 每条消息 8 token 开销 + tools schema 开销。对 #10 四轮成功请求高估约 13%（宁可高估：早裁一点，不吃 413）。每次请求前日志记 prompt 估算 + 输出上限 + 总量，对照 8000 天花板。
+  - **工具结果入口截断**：RESULT_CHARS 20000 → **3000**（头 2000 + 尾 1000，截断处注明可用 bash 拉具体段落）。task.md 与 instruction 100% 重复（核过：86/86 长行都在 instruction 里），截断重读不丢规格。
+  - **二进制守卫**：read_file 按扩展名（xlsx/dxf/pdf/图片/zip 等）+ 内容嗅探（NUL / 控制字节比例，中文文本不受影响）拒绝二进制，返回短提示让模型改用 bash+Python（openpyxl/ezdxf/PyPDF2 按扩展名给提示）打印紧凑摘要；bash 输出是二进制（`cat t.xlsx`）同样抑制。system prompt 和 read_file 工具描述同步说明。
+  - **渐进裁剪**：旧裁剪只切 >2000 字符的旧结果，中等结果堆起来永远超预算。改成四遍：旧结果切到 1000 → 400 → stub（注明文件还在盘上、只拉需要的部分）→ 丢最旧的 assistant+tool 整轮。system/instruction 永不裁，最新一条工具结果永不裁（模型还没看；宁可缩输出上限）。
+  - **413 缩减重试**：收到 413 不放弃——裁剪到当前估算的 80% + 输出上限 ×0.75（下限 512），最多重试 4 次；缩小的上限整轮保留（这是校准不是瞬态）。代理层不改（413 原样透传是对的）。
+- **验证**：test_harness_guards.py 27/27（新增 10：请求体积不超天花板、渐进裁剪到 stub/丢轮、裁无可裁时放弃、二进制守卫 ×5、413 缩减重试成功、413 耗尽放弃）；smoke 6/6（env 断言更新）；test_groq_proxy.py 12 过（2 skip，同 Step 10 的沙箱原因）；py_compile + YAML 校验全过。**#10 轨迹形状回放**（instruction 7986 字符 + 原始结果大小，xlsx 改拒绝）：12 轮请求总量 4958 → 稳定 ~7250–7530，全部 < 8000；#10 死亡的第 5 轮回放值 7529。
+- **额度现实**：估算偏保守，实际单请求约 6500–6700 token；TPM 窗口意味着持续约一轮/分钟（429 等待自动 pacing）；今天剩约 18 万 token ≈ 26 轮。够不够做完这题看 #11。
+- 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。传完触发 dev-run #11。

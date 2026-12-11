@@ -21,11 +21,16 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# MAX_OUTPUT_TOKENS 4096 (was 32000): at ~4 tok/s on the 4-vCPU runner a
-# 32000-token reply needs 2+ hours, but the egress proxy and the client
-# both kill a request after 1800 s — run #6 burned 7 x 30 min retrying the
-# identical long reply. Replies cut off by the cap are continued by the
-# harness nudge, so capping costs turns, not work. The harness default
-# matches; this env value is what the evaluator actually applies.
+# Request sizing for Groq's free tier (dev-run #10). Groq counts a
+# request as prompt tokens + max_completion_tokens against the 8,000
+# tokens/min limit, so one request over 8,000 is rejected with 413 and
+# waiting never helps: run #10 died at prompt ~8700 + cap 4096 = 12806.
+# PROMPT_TOKEN_BUDGET 5500 + MAX_OUTPUT_TOKENS 2048 = 7548 stays under
+# the ceiling with margin. (History: 32000 -> 4096 after run #6, where
+# a 32000-token reply at ~4 tok/s needed 2+ hours and the 1800 s wall
+# killed it on every attempt; replies cut by the cap are continued by
+# the harness nudge, so capping costs turns, not work.) The harness
+# defaults match; these env values are what the evaluator applies.
 env:
-  MAX_OUTPUT_TOKENS: "4096"
+  MAX_OUTPUT_TOKENS: "2048"
+  PROMPT_TOKEN_BUDGET: "5500"
