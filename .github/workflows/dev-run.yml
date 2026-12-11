@@ -14,7 +14,9 @@
 # google-cloud model only through MODEL_PROXY_URL / MODEL_PROXY_KEY. The
 # kit does NOT check the proxy's model name, so MODEL_PROXY_URL can point
 # at any OpenAI-compatible server that answers /v1/chat/completions with
-# tool calls. Here that server is groq_proxy.py on localhost:8080, which
+# tool calls. Here that server is groq_proxy.py on port 8080 (bound to
+# 0.0.0.0 -- the container reaches it via host.docker.internal, see the
+# Start Groq proxy step), which
 # rewrites the model the kit sends ("gpt-oss-120b", judge:
 # "gpt-oss-120b-judge") to Groq's "openai/gpt-oss-120b" and forwards with
 # GROQ_API_KEY. submission.yaml is NOT modified: the google-cloud config
@@ -99,17 +101,26 @@ jobs:
 
       - name: Start Groq proxy (model openai/gpt-oss-120b)
         run: |
-          # groq_proxy.py listens on 127.0.0.1:8080 and rewrites whatever
+          # groq_proxy.py listens on 0.0.0.0:8080 and rewrites whatever
           # model name the kit sends to Groq's openai/gpt-oss-120b. The
-          # Groq key comes from the repo secret GROQ_API_KEY (free
-          # GroqCloud key, console.groq.com). GitHub masks secret values
-          # in logs -- never echo it, and the proxy never prints it.
+          # bind MUST be 0.0.0.0, not 127.0.0.1: the harness runs in a
+          # container and the kit rewrites MODEL_PROXY_URL's localhost to
+          # host.docker.internal, which resolves to the host bridge IP --
+          # a loopback-only listener never sees those connections
+          # (dev-run #9 died exactly here: "could not connect to
+          # host.docker.internal:8080", agent calls never reached the
+          # proxy; the old llama-server step used --host 0.0.0.0 for the
+          # same reason). The Groq key comes from the repo secret
+          # GROQ_API_KEY (free GroqCloud key, console.groq.com). GitHub
+          # masks secret values in logs -- never echo it, and the proxy
+          # never prints it.
           if [ -z "${{ secrets.GROQ_API_KEY }}" ]; then
             echo "ERROR: GROQ_API_KEY secret is not set on this repo"
             echo "(Settings > Secrets and variables > Actions > New repository secret)"
             exit 1
           fi
           export GROQ_API_KEY="${{ secrets.GROQ_API_KEY }}"
+          export GROQ_PROXY_HOST=0.0.0.0
           nohup python3 groq_proxy.py > "$RUNNER_TEMP/groq-proxy.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/groq-proxy.pid"
           # Readiness = the proxy answers /v1/models locally (no Groq
