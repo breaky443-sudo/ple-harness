@@ -31,7 +31,13 @@ Covers the two failures that cost dev-run #6 its score:
   stay under the 8,000 single-request ceiling, binary files are refused
   by read_file, tool results are clipped on entry, trimming progresses
   until the prompt fits, and a 413 shrinks the request and retries
-  instead of ending the run.
+  instead of ending the run;
+* the bad-tool-JSON recovery (run #11): a tool call whose arguments are
+  not valid JSON must NOT be resent verbatim (5 identical retries burned
+  ~25k tokens); the loop feeds the failure back as an observation,
+  bumps the temperature and re-asks, bounded, and the partial bad
+  arguments are captured for the log instead of dying with the stream
+  exception.
 """
 
 import asyncio
@@ -96,10 +102,12 @@ class ScriptedModel:
         self._replies = list(replies)
         self.seen_messages: list[list[dict]] = []
         self.seen_max_tokens: list[int | None] = []
+        self.seen_temperatures: list[float | None] = []
 
-    async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
+    async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
         self.seen_messages.append([dict(m) for m in messages])
         self.seen_max_tokens.append(max_tokens)
+        self.seen_temperatures.append(temperature)
         return self._replies.pop(0)
 
 
@@ -223,7 +231,10 @@ class FakeStream:
     async def __anext__(self):
         if not self._chunks:
             raise StopAsyncIteration
-        return self._chunks.pop(0)
+        item = self._chunks.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 class FakeCompletions:
@@ -331,6 +342,50 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(seen[0]["stream"])
         self.assertEqual(seen[0]["stream_options"], {"include_usage": True})
         self.assertEqual(seen[0]["max_completion_tokens"], harness.MAX_OUTPUT_TOKENS)
+        # Temperature is explicit (run #11 sent none: provider default).
+        self.assertEqual(seen[0]["temperature"], harness.MODEL_TEMPERATURE)
+
+    async def test_stream_error_keeps_partial_tool_call(self) -> None:
+        """Run #11: the bad arguments died with the stream exception.
+
+        A mid-stream error must carry the partial reply (tool name +
+        argument fragment) so the loop can log what the model tried.
+        """
+        bad_args = '{"command": "python3 -c \\"import openpyxl; print('
+        chunks = [
+            FakeChunk(
+                [
+                    _choice(
+                        _delta(
+                            calls=[_tool_call(0, "call-9", "bash", bad_args)]
+                        )
+                    )
+                ]
+            ),
+            RuntimeError("Failed to parse tool call arguments as JSON"),
+        ]
+        seen: list[dict] = []
+        sys.modules["openai"] = FakeOpenAIModule(chunks, seen)  # type: ignore[assignment]
+        old_model = harness.MODEL
+        harness.MODEL = "test-model"
+        try:
+            model = harness.OpenAIModel()
+            with self.assertRaises(RuntimeError) as ctx:
+                await model.complete(
+                    [{"role": "user", "content": "hi"}],
+                    harness.TOOLS,
+                    tool_choice="auto",
+                    timeout=None,
+                    temperature=0.3,
+                )
+        finally:
+            del sys.modules["openai"]
+            harness.MODEL = old_model
+        summary = harness._partial_reply_summary(ctx.exception)
+        self.assertIn("tool=bash", summary)
+        self.assertIn(f"args_chars={len(bad_args)}", summary)
+        self.assertIn("openpyxl", summary)
+        self.assertEqual(seen[0]["temperature"], 0.3)
 
 
 class PromptBudgetTests(unittest.IsolatedAsyncioTestCase):
@@ -630,7 +685,7 @@ class UsageLoggingTests(unittest.IsolatedAsyncioTestCase):
         calls = {"n": 0}
 
         class FlakyModel:
-            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
                 calls["n"] += 1
                 if calls["n"] == 1:
                     raise _FakeRateLimitError("0")
@@ -726,7 +781,7 @@ class ShrinkRetryTests(unittest.IsolatedAsyncioTestCase):
         seen_caps: list[int | None] = []
 
         class TooLargeOnceModel:
-            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
                 calls["n"] += 1
                 seen_caps.append(max_tokens)
                 if calls["n"] == 1:
@@ -758,7 +813,7 @@ class ShrinkRetryTests(unittest.IsolatedAsyncioTestCase):
         calls = {"n": 0}
 
         class AlwaysTooLargeModel:
-            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
                 calls["n"] += 1
                 raise _FakeTooLargeError()
 
@@ -771,6 +826,126 @@ class ShrinkRetryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             harness.choose_model = old
         self.assertEqual(calls["n"], harness.MAX_SHRINK_RETRIES + 1)
+
+
+class _FakeBadToolJsonError(Exception):
+    """Stands in for Groq's mid-stream APIError (no status_code)."""
+
+    def __init__(self, partial_args: str = '{"command": "python3 <<\'EOF\'') -> None:
+        super().__init__("Failed to parse tool call arguments as JSON")
+        self.partial_reply = {
+            "text": "",
+            "tool_calls": [
+                {"id": "call-x", "name": "bash", "arguments": partial_args}
+            ],
+            "finish_reason": None,
+        }
+
+
+class BadToolJsonRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_classifier_matches_groq_wording_only(self) -> None:
+        self.assertTrue(harness._is_bad_tool_json_error(_FakeBadToolJsonError()))
+        self.assertFalse(
+            harness._is_bad_tool_json_error(RuntimeError("connection dropped"))
+        )
+        self.assertFalse(harness._is_bad_tool_json_error(_FakeTooLargeError()))
+
+    async def test_bad_json_recovers_with_observation_not_replay(self) -> None:
+        """Run-#11 shape: bad JSON once, then a good short call.
+
+        The re-ask must carry the parse-failure observation and a
+        bumped temperature -- not the identical request -- and the
+        partial bad arguments must land in the log.
+        """
+        calls = {"n": 0}
+        seen_messages: list[list[dict]] = []
+        seen_temperatures: list[float | None] = []
+
+        class BadOnceModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
+                calls["n"] += 1
+                seen_messages.append([dict(m) for m in messages])
+                seen_temperatures.append(temperature)
+                if calls["n"] == 1:
+                    raise _FakeBadToolJsonError()
+                if calls["n"] == 2:
+                    return _tool_reply("ls templates")
+                return _reply("Done.")
+
+        old = harness.choose_model
+        harness.choose_model = lambda: BadOnceModel()  # type: ignore[assignment]
+        try:
+            session = FakeSession()
+            session.exec_outputs = ["ok\n", "OK\n"]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("Done.", final)
+        # Only the good call ran; the bad one was rejected pre-execution.
+        self.assertEqual(
+            [c for c in session.exec_calls if "zipfile.ZipFile" not in c],
+            ["ls templates"],
+        )
+        # Re-ask carried the observation; first request did not.
+        self.assertNotIn(
+            "not valid JSON", str(seen_messages[0][-1].get("content", ""))
+        )
+        observation = seen_messages[1][-1]["content"]
+        self.assertIn("not valid JSON", observation)
+        self.assertIn("SHORT arguments", observation)
+        self.assertIn("nothing ran", observation)
+        # Temperature: base -> bumped for the re-ask -> base again.
+        self.assertEqual(
+            seen_temperatures,
+            [harness.MODEL_TEMPERATURE, 0.3, harness.MODEL_TEMPERATURE],
+        )
+        # Partial bad arguments were logged, not lost with the error.
+        self.assertTrue(
+            any(
+                "bad tool-call JSON" in log and "tool=bash" in log
+                for log in session.logs
+            )
+        )
+
+    async def test_bad_json_exhaustion_gives_up_bounded(self) -> None:
+        """A model stuck on bad JSON must not burn retries forever."""
+        calls = {"n": 0}
+        seen_messages: list[list[dict]] = []
+        seen_temperatures: list[float | None] = []
+
+        class AlwaysBadModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
+                calls["n"] += 1
+                seen_messages.append([dict(m) for m in messages])
+                seen_temperatures.append(temperature)
+                raise _FakeBadToolJsonError()
+
+        old = harness.choose_model
+        harness.choose_model = lambda: AlwaysBadModel()  # type: ignore[assignment]
+        try:
+            session = FakeSession()
+            with self.assertRaises(_FakeBadToolJsonError):
+                await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        # Initial attempt + bounded recovery re-asks, then give up.
+        self.assertEqual(calls["n"], harness.MAX_BAD_TOOL_JSON_RETRIES + 1)
+        self.assertEqual(seen_temperatures, [0.2, 0.3, 0.4, 0.4])
+        # One observation, escalated in place to the simplest-call form.
+        observations = [
+            m
+            for m in seen_messages[-1]
+            if "not valid JSON" in str(m.get("content", ""))
+        ]
+        self.assertEqual(len(observations), 1)
+        self.assertIn("simplest possible", observations[0]["content"])
+        self.assertIn("under 300 characters", observations[0]["content"])
+        self.assertTrue(
+            any("recovery retries exhausted" in log for log in session.logs)
+        )
+        # No verbatim-replay backoff was used for this error class.
+        self.assertFalse(any("again in" in log for log in session.logs))
 
 
 if __name__ == "__main__":
