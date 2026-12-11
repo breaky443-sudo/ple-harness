@@ -493,5 +493,80 @@ class DeliverableGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got, "uncheckable")
 
 
+class _FakeRateLimitError(Exception):
+    """Stands in for openai.RateLimitError: status_code + response headers."""
+
+    def __init__(self, retry_after: str | None) -> None:
+        super().__init__("429 rate limit")
+        self.status_code = 429
+        headers = {"Retry-After": retry_after} if retry_after is not None else {}
+        self.response = SimpleNamespace(headers=headers)
+
+
+class RetryAfterTests(unittest.TestCase):
+    def test_parses_retry_after_header(self) -> None:
+        self.assertEqual(
+            harness._retry_after_seconds(_FakeRateLimitError("45")), 45.0
+        )
+        self.assertEqual(
+            harness._retry_after_seconds(_FakeRateLimitError("0")), 0.0
+        )
+
+    def test_missing_or_garbage_retry_after_is_none(self) -> None:
+        self.assertIsNone(harness._retry_after_seconds(_FakeRateLimitError(None)))
+        self.assertIsNone(
+            harness._retry_after_seconds(_FakeRateLimitError("Wed, 21 Oct 2026 07:28:00 GMT"))
+        )
+        self.assertIsNone(harness._retry_after_seconds(RuntimeError("boom")))
+
+
+class UsageLoggingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_usage_logged_with_running_total(self) -> None:
+        """Every model call logs its tokens and the run total (Groq cap watch)."""
+        model = ScriptedModel(
+            [
+                _tool_reply("ls"),
+                _reply("Done."),
+            ]
+        )
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        try:
+            session = FakeSession()
+            session.exec_outputs = ["ok\n", "OK\n"]
+            await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        usage_logs = [log for log in session.logs if log.startswith("usage:")]
+        self.assertEqual(len(usage_logs), 2)
+        self.assertIn("+10 in / +10 out", usage_logs[0])
+        self.assertIn("run total 20 in / 20 out", usage_logs[1])
+
+    async def test_429_with_retry_after_is_retried(self) -> None:
+        """A 429 is retried instead of failing the run (fixed wait is the floor)."""
+        calls = {"n": 0}
+
+        class FlakyModel:
+            async def complete(self, messages, tools, tool_choice, timeout):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise _FakeRateLimitError("0")
+                if calls["n"] == 2:
+                    return _tool_reply("ls")
+                return _reply("Done.")
+
+        old = harness.choose_model
+        harness.choose_model = lambda: FlakyModel()  # type: ignore[assignment]
+        try:
+            session = FakeSession()
+            session.exec_outputs = ["ok\n", "OK\n"]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("Done.", final)
+        self.assertTrue(any("again in 5 s" in log for log in session.logs))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -234,11 +234,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "4096")
 
     def test_required_files_and_license_headers(self) -> None:
-        for name in ("serve.py", "harness.py", "ple_bridge.py", "LICENSE",
-                     "requirements.txt", "submission.yaml"):
+        for name in ("serve.py", "harness.py", "ple_bridge.py", "groq_proxy.py",
+                     "LICENSE", "requirements.txt", "submission.yaml"):
             self.assertTrue((ROOT / name).is_file(), f"missing {name}")
         header = "Licensed under the Apache License"
-        for name in ("serve.py", "harness.py", "ple_bridge.py"):
+        for name in ("serve.py", "harness.py", "ple_bridge.py", "groq_proxy.py"):
             self.assertIn(header, (ROOT / name).read_text(encoding="utf-8"))
         self.assertIn("Apache License", (ROOT / "LICENSE").read_text(encoding="utf-8"))
         reqs = (ROOT / "requirements.txt").read_text(encoding="utf-8")
