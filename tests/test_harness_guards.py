@@ -26,7 +26,12 @@ Covers the two failures that cost dev-run #6 its score:
 * the deliverable guard (run #7): a text-only summary must not end the
   run while the named deliverable is missing, empty or an unreadable
   zip -- the model gets nudges to rebuild it, and the run ends after
-  MAX_DELIVERABLE_NUDGES instead of looping forever.
+  MAX_DELIVERABLE_NUDGES instead of looping forever;
+* the Groq request-sizing guards (run #10): prompt budget + output cap
+  stay under the 8,000 single-request ceiling, binary files are refused
+  by read_file, tool results are clipped on entry, trimming progresses
+  until the prompt fits, and a 413 shrinks the request and retries
+  instead of ending the run.
 """
 
 import asyncio
@@ -53,6 +58,7 @@ class FakeSession:
         self.exec_calls: list[str] = []
         self.exec_outputs: list[str] = []  # popped in order; default "ok\n"
         self.exec_raises: bool = False
+        self.files: dict[str, bytes] = {}
         self.logs: list[str] = []
         self.usages: list[dict] = []
 
@@ -75,10 +81,12 @@ class FakeSession:
         return {"exit_code": 0, "output": output}
 
     async def read_file(self, path: str) -> bytes:
-        raise AssertionError("read_file not used in this test")
+        return self.files[path]
 
     async def write_file(self, path: str, content: str | bytes) -> int:
-        raise AssertionError("write_file not used in this test")
+        data = content.encode() if isinstance(content, str) else content
+        self.files[path] = data
+        return len(data)
 
 
 class ScriptedModel:
@@ -87,9 +95,11 @@ class ScriptedModel:
     def __init__(self, replies: list[harness.ModelReply]) -> None:
         self._replies = list(replies)
         self.seen_messages: list[list[dict]] = []
+        self.seen_max_tokens: list[int | None] = []
 
-    async def complete(self, messages, tools, tool_choice, timeout):
+    async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
         self.seen_messages.append([dict(m) for m in messages])
+        self.seen_max_tokens.append(max_tokens)
         return self._replies.pop(0)
 
 
@@ -324,12 +334,32 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PromptBudgetTests(unittest.IsolatedAsyncioTestCase):
-    def test_estimate_tokens_counts_chars_over_four(self) -> None:
+    def test_estimate_tokens_is_conservative(self) -> None:
+        # chars/3.5 + per-message overhead + tool schemas. chars/4
+        # underestimated run #10's fifth prompt by ~18% and the request
+        # died on Groq's 8,000 single-request ceiling; over-estimating
+        # trims a little early instead.
         messages = [
             {"role": "system", "content": "x" * 400},
             {"role": "tool", "content": "y" * 800},
         ]
-        self.assertEqual(harness._estimate_tokens(messages), 300)
+        expected = (
+            int(1200 / harness.CHARS_PER_TOKEN)
+            + 2 * harness.MESSAGE_TOKEN_OVERHEAD
+            + harness.TOOLS_TOKEN_OVERHEAD
+        )
+        self.assertEqual(harness._estimate_tokens(messages), expected)
+        self.assertGreater(harness._estimate_tokens(messages), 1200 // 4)
+
+    def test_request_sizing_stays_under_groq_ceiling(self) -> None:
+        # Groq counts prompt + max_completion_tokens against 8,000/min;
+        # one request over that is a 413 and waiting never helps
+        # (run #10: ~8700 + 4096 = 12806 requested, limit 8000).
+        self.assertLessEqual(
+            harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS, 7600
+        )
+        # The output cap still leaves room for reasoning + a code turn.
+        self.assertGreaterEqual(harness.MAX_OUTPUT_TOKENS, 1024)
 
     async def test_trim_context_cuts_old_long_tool_results(self) -> None:
         session = FakeSession()
@@ -349,6 +379,59 @@ class PromptBudgetTests(unittest.IsolatedAsyncioTestCase):
         # 32000 at ~4 tok/s needs 2+ hours per reply; the 1800 s wall kills
         # it on every attempt (run #6). The cap must stay small.
         self.assertLessEqual(harness.MAX_OUTPUT_TOKENS, 8192)
+
+    async def test_trim_progresses_to_stub_and_drop(self) -> None:
+        """Repeated trims must eventually fit any budget or give up.
+
+        Run-#10 shape: many medium tool results, none individually huge.
+        The old trim only cut results over 2k chars, so a prompt built
+        from medium results stayed over budget forever.
+        """
+        session = FakeSession()
+        messages: list[dict] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+        ]
+        for i in range(6):
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"c{i}",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": "{}"},
+                        }
+                    ],
+                }
+            )
+            messages.append(
+                {"role": "tool", "tool_call_id": f"c{i}", "content": "z" * 1500}
+            )
+        before = harness._estimate_tokens(messages)
+        passes = 0
+        while harness._estimate_tokens(messages) > 1200 and passes < 50:
+            if not await harness._trim_context(session, messages, "test trim"):  # type: ignore[arg-type]
+                break
+            passes += 1
+        self.assertLess(harness._estimate_tokens(messages), before)
+        self.assertLessEqual(harness._estimate_tokens(messages), 1200)
+        # System and instruction are never touched.
+        self.assertEqual(messages[0]["content"], "sys")
+        self.assertEqual(messages[1]["content"], "task")
+        # The most recent tool result survives intact.
+        self.assertEqual(messages[-1]["content"], "z" * 1500)
+
+    async def test_trim_gives_up_when_nothing_left(self) -> None:
+        session = FakeSession()
+        messages: list[dict] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+        ]
+        self.assertFalse(
+            await harness._trim_context(session, messages, "test trim")  # type: ignore[arg-type]
+        )
 
 
 DELIVERABLE = (
@@ -547,7 +630,7 @@ class UsageLoggingTests(unittest.IsolatedAsyncioTestCase):
         calls = {"n": 0}
 
         class FlakyModel:
-            async def complete(self, messages, tools, tool_choice, timeout):
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
                 calls["n"] += 1
                 if calls["n"] == 1:
                     raise _FakeRateLimitError("0")
@@ -566,6 +649,128 @@ class UsageLoggingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls["n"], 3)
         self.assertIn("Done.", final)
         self.assertTrue(any("again in 5 s" in log for log in session.logs))
+
+
+class BinaryGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Run #10: read_file on an .xlsx dumped ~3300 tokens of garbage."""
+
+    async def test_read_file_refuses_binary_extension(self) -> None:
+        session = FakeSession()
+        session.files["/app/templates/lateral_schedule_template.xlsx"] = (
+            b"PK\x03\x04" + bytes(range(256)) * 40
+        )
+        out = await harness.run_tool(
+            session,  # type: ignore[arg-type]
+            {
+                "name": "read_file",
+                "arguments": json.dumps(
+                    {"path": "/app/templates/lateral_schedule_template.xlsx"}
+                ),
+            },
+        )
+        self.assertIn("binary file", out)
+        self.assertIn("openpyxl", out)
+        self.assertLess(len(out), 600)
+
+    async def test_read_file_refuses_binary_content_any_extension(self) -> None:
+        session = FakeSession()
+        session.files["/app/data.txt"] = b"\x00\x01\x02\x03" * 500
+        out = await harness.run_tool(
+            session,  # type: ignore[arg-type]
+            {"name": "read_file", "arguments": json.dumps({"path": "/app/data.txt"})},
+        )
+        self.assertIn("binary file", out)
+
+    async def test_read_file_text_still_works_and_clips(self) -> None:
+        session = FakeSession()
+        session.files["/app/task.md"] = ("spec line\n" * 1000).encode()
+        out = await harness.run_tool(
+            session,  # type: ignore[arg-type]
+            {"name": "read_file", "arguments": json.dumps({"path": "/app/task.md"})},
+        )
+        self.assertIn("spec line", out)
+        self.assertIn("characters cut", out)
+        self.assertLessEqual(len(out), harness.RESULT_CHARS + 200)
+
+    async def test_bash_binary_output_suppressed(self) -> None:
+        session = FakeSession()
+        session.exec_outputs = ["PK\x03\x04" + "\ufffd" * 2000]
+        out = await harness.run_tool(
+            session,  # type: ignore[arg-type]
+            {"name": "bash", "arguments": json.dumps({"command": "cat t.xlsx"})},
+        )
+        self.assertIn("binary output suppressed", out)
+        self.assertLess(len(out), 400)
+
+    def test_looks_binary_chinese_text_passes(self) -> None:
+        self.assertFalse(harness._looks_binary("任务说明：计算剪力。\n".encode()))
+        self.assertFalse(harness._looks_binary_text("任务说明：计算剪力。\n"))
+        self.assertTrue(harness._looks_binary(b"PK\x03\x04\x14\x00\x00\x00"))
+
+
+class _FakeTooLargeError(Exception):
+    """Stands in for openai.APIStatusError with status 413 (Groq TPM)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Request too large for model openai/gpt-oss-120b on tokens "
+            "per minute (TPM): Limit 8000, Requested 12806"
+        )
+        self.status_code = 413
+
+
+class ShrinkRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_413_shrinks_and_retries(self) -> None:
+        """Run-#10 shape: first request 413s; trim + smaller cap, retry."""
+        calls = {"n": 0}
+        seen_caps: list[int | None] = []
+
+        class TooLargeOnceModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
+                calls["n"] += 1
+                seen_caps.append(max_tokens)
+                if calls["n"] == 1:
+                    raise _FakeTooLargeError()
+                if calls["n"] == 2:
+                    return _tool_reply("ls")
+                return _reply("Done.")
+
+        old = harness.choose_model
+        harness.choose_model = lambda: TooLargeOnceModel()  # type: ignore[assignment]
+        try:
+            session = FakeSession()
+            session.exec_outputs = ["ok\n", "OK\n"]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("Done.", final)
+        # Output cap shrank after the 413 and stayed shrunk.
+        self.assertEqual(seen_caps[0], harness.MAX_OUTPUT_TOKENS)
+        self.assertLess(seen_caps[1], seen_caps[0])
+        self.assertEqual(seen_caps[2], seen_caps[1])
+        self.assertTrue(any("413 request too large" in log for log in session.logs))
+        # Prompt estimate is logged before every request.
+        self.assertTrue(any(log.startswith("request: prompt est") for log in session.logs))
+
+    async def test_413_exhaustion_gives_up(self) -> None:
+        """A request that stays too large must not loop forever."""
+        calls = {"n": 0}
+
+        class AlwaysTooLargeModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None):
+                calls["n"] += 1
+                raise _FakeTooLargeError()
+
+        old = harness.choose_model
+        harness.choose_model = lambda: AlwaysTooLargeModel()  # type: ignore[assignment]
+        try:
+            session = FakeSession()
+            with self.assertRaises(_FakeTooLargeError):
+                await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old
+        self.assertEqual(calls["n"], harness.MAX_SHRINK_RETRIES + 1)
 
 
 if __name__ == "__main__":
