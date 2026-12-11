@@ -21,8 +21,10 @@ verified without a real Groq key or any outbound call.
 Run:  python3 tests/test_groq_proxy.py -v
 """
 
+import http.client
 import http.server
 import json
+import socket
 import sys
 import threading
 import unittest
@@ -248,6 +250,63 @@ class GroqProxyTests(unittest.TestCase):
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(ctx.exception.code, 400)
         self.assertEqual(self.fake.requests, [])
+
+
+class BindTests(unittest.TestCase):
+    """Regression for dev-run #9: the harness runs in a container and
+    reaches the proxy via host.docker.internal (the host bridge IP), so
+    the workflow binds 0.0.0.0. A 127.0.0.1 bind must refuse non-loopback
+    connections; a 0.0.0.0 bind must accept them."""
+
+    def _non_loopback_ip(self) -> str:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))  # no packet sent; picks the iface
+            ip = sock.getsockname()[0]
+        except OSError:
+            self.skipTest("no non-loopback interface available")
+        finally:
+            sock.close()
+        if ip.startswith("127."):
+            self.skipTest("only loopback interface available")
+        return ip
+
+    def _serve(self, host: str) -> groq_proxy.GroqProxyServer:
+        proxy = groq_proxy.run_server(
+            host,
+            0,
+            api_key="test-key",
+            base_url="http://127.0.0.1:1/v1",  # /v1/models never goes upstream
+            model="openai/gpt-oss-120b",
+        )
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        return proxy
+
+    def _get_models(self, ip: str, port: int) -> int:
+        url = f"http://{ip}:{port}/v1/models"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                return resp.status
+        except http.client.BadStatusLine as exc:
+            # Some sandboxes intercept TCP to non-loopback addresses with a
+            # policy banner instead of routing it; bind behaviour cannot
+            # be observed there. Skip rather than fail.
+            if "Other TCP connections" in str(exc):
+                self.skipTest("sandbox intercepts non-loopback TCP")
+            raise
+
+    def test_wildcard_bind_reachable_off_loopback(self) -> None:
+        ip = self._non_loopback_ip()
+        proxy = self._serve("0.0.0.0")
+        self.assertEqual(self._get_models(ip, proxy.server_address[1]), 200)
+
+    def test_loopback_bind_refuses_off_loopback(self) -> None:
+        ip = self._non_loopback_ip()
+        proxy = self._serve("127.0.0.1")
+        with self.assertRaises(urllib.error.URLError):
+            self._get_models(ip, proxy.server_address[1])
 
 
 class RetryAfterTests(unittest.TestCase):
