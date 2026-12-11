@@ -398,3 +398,16 @@ PASS in 0.58s
 - **验证**：test_harness_guards.py 27/27（新增 10：请求体积不超天花板、渐进裁剪到 stub/丢轮、裁无可裁时放弃、二进制守卫 ×5、413 缩减重试成功、413 耗尽放弃）；smoke 6/6（env 断言更新）；test_groq_proxy.py 12 过（2 skip，同 Step 10 的沙箱原因）；py_compile + YAML 校验全过。**#10 轨迹形状回放**（instruction 7986 字符 + 原始结果大小，xlsx 改拒绝）：12 轮请求总量 4958 → 稳定 ~7250–7530，全部 < 8000；#10 死亡的第 5 轮回放值 7529。
 - **额度现实**：估算偏保守，实际单请求约 6500–6700 token；TPM 窗口意味着持续约一轮/分钟（429 等待自动 pacing）；今天剩约 18 万 token ≈ 26 轮。够不够做完这题看 #11。
 - 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。传完触发 dev-run #11。
+
+## Step 12 — dev-run #11 结果与坏 JSON 恢复修复（2026-12-11）
+
+- **dev-run #11（run 48754568156，2026-12-11 17:29–17:45 CST，15m52s，conclusion=failure，score 0.000，harness error 445s）**：体积修复生效——6 轮成功（`ls -R` → read task.md → `ls project/30_structural` → pdfinfo 设计标准 PDF → `ls templates` → read_file xlsx 模板被二进制守卫拒绝），prompt 估算 2908→5322，每次请求总量都在线内，没有 413；二进制守卫生效（read_file xlsx 后 prompt 只涨约 167）；prompt caching 命中过一次（cached 4096）。6 轮 usage 合计 23384 in / 1334 out。429 等待每轮 16–35 秒是 TPM 窗口正常 pacing，未动。
+- **死因**：第 7 轮模型工具调用参数不是合法 JSON，Groq 在流中途抛 `Failed to parse tool call arguments as JSON`（APIError，无 status_code，代理日志里是 status=200 的流内错误 chunk）。harness 把**完全相同的请求**按 5/15/30/60/120 秒退避重试了 5 次（连同首次共 6 次同一 prompt 估算 5322），每次同一坏输出，然后放弃。5 次重试白烧约 2.5 万 token（每次 prompt 约 5k；失败调用的 usage 不进 metrics，23384/1334 只含 6 轮成功）。今天额度按主代理估算还剩约 13 万。
+- **坏参数长什么样：看不到，日志不够。** ple-harness.txt 只记了错误字符串；serve.log 只有堆栈；trajectory/final_metrics 只含成功轮次；代理按设计不记请求/响应体，只记 status。原始坏参数在 `OpenAIModel.complete()` 流式迭代抛错时随异常一起丢了——已累积的 partial tool-call 片段是局部变量，没人保存。只能推测：上一轮刚被二进制守卫拒绝读 xlsx，下一步大概率是想用 bash+Python（openpyxl）查模板，长脚本/嵌套引号/heredoc 把参数写坏，或参数超输出 cap 被截断（finish_reason 也没留下，无从确认）。另外核实：代码**从没设过 temperature**（走供应商默认，不是 0），同 prompt 同坏输出是模型陷在高概率吸引子里，原样重发逃不出来。
+- **修复（本地提交，待传）**：
+  - **不原样重发**：识别坏 JSON 错误类（Groq 原文 + 400 变体正则），把失败作为观察喂回去——点明调用被拒、什么都没跑、不要重复、只发一个短参数调用（<800 字符）、二进制用紧凑 one-liner 查、大文件分块写（part 文件 + cat）、避开嵌套引号和长 heredoc。最多恢复重试 **3 次**，观察逐次升级（第 3 次要求最简单调用：参数 <300 字符的 ls/read_file），同一条观察原地升级不堆叠，省 prompt。恢复重问不睡觉（代理 429 pacing 已在限速）。成功后计数/温度复位。
+  - **temperature 显式化**：基线 **0.2**（工具语法稳定），每次恢复重问 +0.1、上限 **0.4**（0.3→0.4→0.4）。变化主要靠观察改 prompt，温度是辅助逃逸；不更高是怕高温本身增加坏 JSON 概率。每次请求日志带 temperature。
+  - **partial 捕获**：流式迭代抛错时把已到达的 text/tool-call 片段挂到异常上（`exc.partial_reply`），主循环恢复前记进日志（工具名、参数字符数、参数前 1000 字符 repr）——下次能直接看到坏在哪；若 Groq 在任何 delta 前就拒，日志会明说没有 partial 到达。
+  - **预防**：system prompt 加工具参数纪律（参数 <~1000 字符、单次一小块、长参数有被拒/截断风险、大文件分块、one-liner 查二进制）；bash/write_file 工具描述同步短参数提醒。
+- **验证**：test_harness_guards.py **31/31**（新增 4：流式错误保留 partial、错误分类、坏 JSON 喂观察+升温恢复且只执行好调用、耗尽 3 次放弃且观察升级到最简形式）；smoke 6/6；test_groq_proxy.py 12 过（2 skip，同前沙箱原因）；py_compile + YAML 校验全过。没调真 Groq、没触发 workflow、submission.yaml 未动。
+- 待传文件：harness.py、tests/test_harness_guards.py、PROGRESS.md。传完触发 dev-run #12。

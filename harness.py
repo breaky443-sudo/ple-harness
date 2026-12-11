@@ -46,6 +46,15 @@ Guardrails (from DESIGN.md stage B)
 * Transient model failures (429 / 5xx / dropped connection) are retried with
   backoff 5s -> 2m, stopping before the wrap-up deadline. A 400 that is not
   about context is fatal.
+* A tool call whose arguments are not valid JSON is NOT retried verbatim:
+  run #11 resent the identical request 5 times, got the identical bad
+  output 5 times, burned ~25k tokens and gave up with nothing graded.
+  Instead the loop feeds the parse failure back as an observation (short
+  arguments, one call, split large content) and re-asks at a slightly
+  higher temperature, at most MAX_BAD_TOOL_JSON_RETRIES times. Whatever
+  partial tool-call text reached the harness before the stream error is
+  logged (truncated) -- in run #11 it was lost with the exception, so
+  the bad arguments themselves were never seen.
 * 240 s before the deadline the loop stops calling tools and asks for the
   final summary (``tool_choice="none"``).
 * Model calls stream (``stream=True``) so tokens flow continuously: the
@@ -147,6 +156,23 @@ PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "5500"))
 # giving up. Bounded so a hopeless request cannot loop forever.
 MAX_SHRINK_RETRIES = 4
 MIN_OUTPUT_TOKENS = 512
+# Sampling temperature, set explicitly (run #11 sent none, so the
+# provider default applied -- not 0, yet the same malformed tool call
+# came back 6 times in a row: the model was in a peaked attractor, and
+# verbatim resends cannot escape one). A low base keeps tool-call syntax
+# stable; each bad-JSON recovery re-ask bumps it a step (capped at 0.4)
+# AND changes the prompt with a parse-failure observation, so the retry
+# is a different generation, not a replay. Bounded retries: each re-ask
+# re-sends a ~5k-token prompt against the 200k/day cap, and run #11's
+# 5 verbatim retries burned ~25k tokens for nothing.
+MODEL_TEMPERATURE = 0.2
+MAX_BAD_TOOL_JSON_RETRIES = 3
+BAD_TOOL_JSON = re.compile(
+    r"parse tool call arguments as JSON"
+    r"|tool call arguments[^.]{0,60}(invalid|not valid|malformed)[^.]{0,20}JSON"
+    r"|invalid JSON[^.]{0,60}tool call",
+    re.I,
+)
 # Warn when the run's token total reaches this many tokens: the Groq free
 # tier caps at 200,000 tokens/day per model, and a run that crosses it
 # mid-task gets 429s until the cap resets at midnight UTC.
@@ -189,6 +215,86 @@ def _retry_after_seconds(exc: BaseException) -> float | None:
         return None
     return seconds if seconds >= 0 else None
 
+
+def _is_bad_tool_json_error(exc: BaseException) -> bool:
+    """True if the endpoint rejected the model's tool-call arguments.
+
+    Groq surfaces this mid-stream as an APIError with no status_code
+    (``Failed to parse tool call arguments as JSON`` -- run #11); other
+    OpenAI-compatible endpoints may use a 400. Either way the request
+    itself was fine and the model's output was not, so the fix is a
+    changed prompt, not a backoff-and-replay.
+    """
+    return bool(BAD_TOOL_JSON.search(str(exc)))
+
+
+def _partial_reply_summary(exc: BaseException) -> str:
+    """One-line summary of the partial reply attached to a stream error.
+
+    OpenAIModel.complete() attaches whatever text / tool-call fragments
+    arrived before the error as ``exc.partial_reply``. Run #11 lost them
+    with the exception, so nobody ever saw the malformed arguments.
+    Arguments are truncated: enough to diagnose (too long? unescaped
+    quotes? truncated mid-string?), not enough to flood the log.
+    """
+    partial = getattr(exc, "partial_reply", None)
+    if not partial:
+        return "no partial reply reached the harness"
+    parts = []
+    for call in partial.get("tool_calls") or []:
+        args = str(call.get("arguments", ""))
+        parts.append(
+            f"tool={call.get('name') or '?'} args_chars={len(args)} "
+            f"args={args[:1000]!r}"
+        )
+    text = str(partial.get("text", ""))
+    if text:
+        parts.append(f"text_chars={len(text)} text={text[:500]!r}")
+    if partial.get("finish_reason"):
+        parts.append(f"finish_reason={partial['finish_reason']}")
+    return "; ".join(parts) or "partial reply was empty"
+
+
+def _bad_tool_json_observation(attempt: int, wrap_up: bool) -> str:
+    """Observation fed back after a malformed tool call (run #11).
+
+    Escalates with each attempt: first just short-and-split, last
+    resort the simplest possible call. The failed call was rejected
+    before execution, so nothing on disk changed -- say so, or the
+    model may assume its script ran.
+    """
+    if wrap_up:
+        return (
+            "Your previous reply was rejected because its tool-call "
+            "arguments were not valid JSON, and it was not executed. "
+            "Time is almost up: do not call any tool, reply with your "
+            "short summary now."
+        )
+    if attempt >= MAX_BAD_TOOL_JSON_RETRIES:
+        return (
+            f"Your tool-call arguments were not valid JSON again "
+            f"(attempt {attempt}); the call was rejected before "
+            "execution and nothing ran. Make the simplest possible "
+            "call now: exactly ONE tool call whose arguments are under "
+            "300 characters -- for example bash with a short `ls` of "
+            "the folder you need, or read_file with only a path. No "
+            "scripts, no heredocs, no embedded file content in this "
+            "call; do the bigger step in small pieces afterwards."
+        )
+    return (
+        "Your previous tool call was rejected before execution because "
+        "its arguments were not valid JSON; nothing ran and no file "
+        "changed. Do not repeat that call. Re-issue exactly ONE tool "
+        "call with SHORT arguments (aim under 800 characters): inspect "
+        "binary files with a compact bash/Python one-liner that prints "
+        "a small summary, and create large files in small chunks "
+        "(several short write_file calls to part files, then `cat` "
+        "them together) instead of one long content argument. Avoid "
+        "nested quotes and long heredocs -- they are what usually "
+        "breaks the JSON."
+    )
+
+
 SYSTEM = (
     "You are an expert engineer working on a task in a Linux container with "
     "no internet access. Your tools act inside that container and bash starts "
@@ -197,6 +303,15 @@ SYSTEM = (
     "binary files use bash with Python instead (openpyxl for .xlsx, ezdxf "
     "for .dxf) and print a compact summary -- never dump a whole file into "
     "the conversation, tool output is clipped and context is scarce. "
+    "Keep every tool call's arguments short (aim under ~1000 characters): "
+    "one compact command or one small chunk of content per call, never a "
+    "whole large script or file in a single argument -- long arguments "
+    "with nested quotes and heredocs risk being rejected as invalid JSON "
+    "before they run, and a reply is capped, so an over-long call is cut "
+    "off mid-argument. Build large files in pieces (short write_file "
+    "calls to part files, then cat them together; or a short script that "
+    "generates the content) and inspect binary files with small Python "
+    "one-liners that print summaries. "
     "Do all arithmetic by running code, never in your head. Write each "
     "deliverable exactly where and in the format the task asks for, then open "
     "it again and check it against the task. "
@@ -230,7 +345,8 @@ def _tool(name: str, description: str, **params: str) -> dict[str, Any]:
 TOOLS = [
     _tool(
         "bash",
-        "Run a bash command (120 s limit) and return its exit code and output.",
+        "Run a bash command (120 s limit) and return its exit code and "
+        "output. Keep the command short; no long heredocs.",
         command="string",
     ),
     _tool(
@@ -241,7 +357,8 @@ TOOLS = [
     ),
     _tool(
         "write_file",
-        "Create or overwrite a file; parent folders are created.",
+        "Create or overwrite a file; parent folders are created. Keep "
+        "content short -- write large files as part files and cat them.",
         path="string",
         content="string",
     ),
@@ -397,6 +514,7 @@ class OpenAIModel:
         tool_choice: str,
         timeout: float | None,
         max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> ModelReply:
         # Streamed: tokens arrive continuously, so neither the egress proxy's
         # 1800 s idle kill nor the client's 1800 s read timeout can fire
@@ -405,6 +523,8 @@ class OpenAIModel:
         # the final chunk when include_usage is set. max_tokens defaults to
         # MAX_OUTPUT_TOKENS; the loop shrinks it after a 413 (Groq counts
         # prompt + max_completion_tokens against its 8,000 ceiling).
+        # temperature defaults to MODEL_TEMPERATURE; the loop bumps it on
+        # bad-tool-JSON recovery re-asks (run #11).
         stream = await asyncio.wait_for(
             self._client.chat.completions.create(
                 model=self._model,
@@ -412,6 +532,7 @@ class OpenAIModel:
                 tools=tools,
                 tool_choice=tool_choice,
                 reasoning_effort=self._effort,
+                temperature=MODEL_TEMPERATURE if temperature is None else temperature,
                 max_completion_tokens=max_tokens or MAX_OUTPUT_TOKENS,
                 stream=True,
                 stream_options={"include_usage": True},
@@ -422,35 +543,49 @@ class OpenAIModel:
         calls: dict[int, dict[str, str]] = {}
         usage: dict[str, int] | None = None
         finish_reason: str | None = None
-        async for chunk in stream:
-            chunk_usage = getattr(chunk, "usage", None)
-            if chunk_usage is not None:
-                details = getattr(chunk_usage, "prompt_tokens_details", None)
-                usage = {
-                    "input": chunk_usage.prompt_tokens,
-                    "output": chunk_usage.completion_tokens,
-                    "cache": (getattr(details, "cached_tokens", 0) or 0),
-                }
-            if not chunk.choices:
-                continue
-            choice = chunk.choices[0]
-            if choice.finish_reason:
-                finish_reason = choice.finish_reason
-            delta = choice.delta
-            if delta.content:
-                text_parts.append(delta.content)
-            for call in delta.tool_calls or []:
-                slot = calls.setdefault(
-                    call.index, {"id": "", "name": "", "arguments": ""}
-                )
-                if call.id:
-                    slot["id"] = call.id
-                fn = call.function
-                if fn is not None:
-                    if fn.name:
-                        slot["name"] = fn.name
-                    if fn.arguments:
-                        slot["arguments"] += fn.arguments
+        try:
+            async for chunk in stream:
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    details = getattr(chunk_usage, "prompt_tokens_details", None)
+                    usage = {
+                        "input": chunk_usage.prompt_tokens,
+                        "output": chunk_usage.completion_tokens,
+                        "cache": (getattr(details, "cached_tokens", 0) or 0),
+                    }
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+                delta = choice.delta
+                if delta.content:
+                    text_parts.append(delta.content)
+                for call in delta.tool_calls or []:
+                    slot = calls.setdefault(
+                        call.index, {"id": "", "name": "", "arguments": ""}
+                    )
+                    if call.id:
+                        slot["id"] = call.id
+                    fn = call.function
+                    if fn is not None:
+                        if fn.name:
+                            slot["name"] = fn.name
+                        if fn.arguments:
+                            slot["arguments"] += fn.arguments
+        except Exception as exc:
+            # A mid-stream error (run #11: Groq rejecting malformed
+            # tool-call arguments) must not take the partial reply
+            # down with it: attach what arrived so the loop can log
+            # the bad arguments (truncated) before recovering.
+            exc.partial_reply = {  # type: ignore[attr-defined]
+                "text": "".join(text_parts),
+                "tool_calls": [
+                    dict(slot) for _, slot in sorted(calls.items())
+                ],
+                "finish_reason": finish_reason,
+            }
+            raise
         tool_calls = [
             {
                 "id": slot["id"] or f"call-{i}",
@@ -496,6 +631,7 @@ class StubModel:
         tool_choice: str,
         timeout: float | None,
         max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> ModelReply:
         self._step += 1
         if tool_choice == "none" or self._step >= 3:
@@ -829,6 +965,9 @@ async def solve(session: ple_bridge.Session) -> str:
     waits = iter(RETRY_WAITS)
     retry_after_retries = 0
     shrink_retries = 0
+    bad_json_retries = 0
+    temperature = MODEL_TEMPERATURE
+    recovery_message: dict[str, Any] | None = None
     output_cap = MAX_OUTPUT_TOKENS
     total_in = total_out = total_cache = 0
     warned_cap = False
@@ -857,7 +996,8 @@ async def solve(session: ple_bridge.Session) -> str:
         est = _estimate_tokens(messages)
         await session.log(
             f"request: prompt est ~{est} tokens + max output "
-            f"{output_cap} = ~{est + output_cap} (Groq ceiling 8000)"
+            f"{output_cap} = ~{est + output_cap} (Groq ceiling 8000), "
+            f"temperature {temperature}"
         )
         try:
             reply = await model.complete(
@@ -866,11 +1006,57 @@ async def solve(session: ple_bridge.Session) -> str:
                 tool_choice="none" if wrap_up else "auto",
                 timeout=None if left is None or wrap_up else max(1.0, left - WRAP_UP_SEC),
                 max_tokens=output_cap,
+                temperature=temperature,
             )
         except asyncio.TimeoutError:
             continue  # a call still running at wrap-up is stopped; ask again
         except Exception as exc:  # model endpoint errors only (openai.APIError)
             status = getattr(exc, "status_code", None)
+            if _is_bad_tool_json_error(exc):
+                # The model's tool-call arguments were not valid JSON
+                # (run #11). NEVER resend verbatim: the identical
+                # request produced the identical bad output 6 times
+                # and burned ~25k tokens. Log the partial bad
+                # arguments, feed the failure back as an observation,
+                # bump the temperature a step and re-ask -- a changed
+                # prompt at a changed temperature is a new generation.
+                # No sleep here: the proxy's 429 pacing already spaces
+                # requests against the TPM window.
+                await session.log(
+                    f"bad tool-call JSON ({str(exc)[:160]}); partial: "
+                    f"{_partial_reply_summary(exc)}"
+                )
+                if bad_json_retries >= MAX_BAD_TOOL_JSON_RETRIES:
+                    await session.log(
+                        "bad tool-call JSON: recovery retries exhausted "
+                        f"({MAX_BAD_TOOL_JSON_RETRIES}); giving up"
+                    )
+                    raise
+                bad_json_retries += 1
+                temperature = round(
+                    min(0.4, MODEL_TEMPERATURE + 0.1 * bad_json_retries), 2
+                )
+                observation = _bad_tool_json_observation(
+                    bad_json_retries, wrap_up
+                )
+                if recovery_message is not None and any(
+                    m is recovery_message for m in messages
+                ):
+                    # Escalate the same observation in place instead of
+                    # stacking near-duplicates into a scarce prompt.
+                    recovery_message["content"] = observation
+                else:
+                    recovery_message = {
+                        "role": "user",
+                        "content": observation,
+                    }
+                    messages.append(recovery_message)
+                await session.log(
+                    f"bad tool-call JSON: recovery retry "
+                    f"{bad_json_retries}/{MAX_BAD_TOOL_JSON_RETRIES} "
+                    f"with observation, temperature -> {temperature}"
+                )
+                continue
             if status == 413:
                 # Single request over Groq's ceiling: the estimate was
                 # low or fixed costs alone are too big. Waiting is
@@ -928,6 +1114,9 @@ async def solve(session: ple_bridge.Session) -> str:
             continue
         waits = iter(RETRY_WAITS)
         shrink_retries = 0
+        bad_json_retries = 0
+        temperature = MODEL_TEMPERATURE
+        recovery_message = None
         if reply.usage:
             in_tok = reply.usage.get("input", 0)
             out_tok = reply.usage.get("output", 0)
