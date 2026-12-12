@@ -37,7 +37,11 @@ Covers the two failures that cost dev-run #6 its score:
   ~25k tokens); the loop feeds the failure back as an observation,
   bumps the temperature and re-asks, bounded, and the partial bad
   arguments are captured for the log instead of dying with the stream
-  exception.
+  exception;
+* the turn/time/token budgets (run #12): ~47 throttled turns over the
+  full 6 h job limit, killed with no deliverable on disk. The loop
+  must force an early checkpoint deliverable, then wrap-up, then a
+  hard stop with tools off -- whichever clock runs out first.
 """
 
 import asyncio
@@ -103,11 +107,13 @@ class ScriptedModel:
         self.seen_messages: list[list[dict]] = []
         self.seen_max_tokens: list[int | None] = []
         self.seen_temperatures: list[float | None] = []
+        self.seen_tool_choices: list[str] = []
 
     async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
         self.seen_messages.append([dict(m) for m in messages])
         self.seen_max_tokens.append(max_tokens)
         self.seen_temperatures.append(temperature)
+        self.seen_tool_choices.append(tool_choice)
         return self._replies.pop(0)
 
 
@@ -409,9 +415,12 @@ class PromptBudgetTests(unittest.IsolatedAsyncioTestCase):
     def test_request_sizing_stays_under_groq_ceiling(self) -> None:
         # Groq counts prompt + max_completion_tokens against 8,000/min;
         # one request over that is a 413 and waiting never helps
-        # (run #10: ~8700 + 4096 = 12806 requested, limit 8000).
+        # (run #10: ~8700 + 4096 = 12806 requested, limit 8000). Run
+        # #12 added the second lesson: a near-ceiling request (7548)
+        # monopolises the per-minute window and every turn waits on
+        # 429s, so the pair now sits ~25% under the ceiling.
         self.assertLessEqual(
-            harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS, 7600
+            harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS, 6200
         )
         # The output cap still leaves room for reasoning + a code turn.
         self.assertGreaterEqual(harness.MAX_OUTPUT_TOKENS, 1024)
@@ -806,7 +815,7 @@ class ShrinkRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_caps[2], seen_caps[1])
         self.assertTrue(any("413 request too large" in log for log in session.logs))
         # Prompt estimate is logged before every request.
-        self.assertTrue(any(log.startswith("request: prompt est") for log in session.logs))
+        self.assertTrue(any(log.startswith("request: turn") for log in session.logs))
 
     async def test_413_exhaustion_gives_up(self) -> None:
         """A request that stays too large must not loop forever."""
@@ -946,6 +955,120 @@ class BadToolJsonRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         # No verbatim-replay backoff was used for this error class.
         self.assertFalse(any("again in" in log for log in session.logs))
+
+
+class BudgetTests(unittest.IsolatedAsyncioTestCase):
+    """Run #12: ~47 turns, 6 h, killed with nothing on disk."""
+
+    def test_budget_stage_thresholds(self) -> None:
+        stage = harness._budget_stage
+        self.assertIsNone(stage(0, 0, 0))
+        self.assertIsNone(stage(harness.CHECKPOINT_TURN - 1, 0, 0))
+        self.assertEqual(stage(harness.CHECKPOINT_TURN, 0, 0), "checkpoint")
+        self.assertEqual(stage(harness.WRAPUP_TURN, 0, 0), "wrapup")
+        self.assertEqual(stage(harness.HARD_TURN, 0, 0), "hard")
+        # Time and token clocks trigger independently of turns.
+        self.assertEqual(stage(1, harness.WRAPUP_ELAPSED_SEC, 0), "wrapup")
+        self.assertEqual(stage(1, harness.HARD_ELAPSED_SEC, 0), "hard")
+        self.assertEqual(stage(1, 0, harness.WRAPUP_TOKENS), "wrapup")
+        self.assertEqual(stage(1, 0, harness.HARD_TOKENS), "hard")
+        # Hard outranks wrapup when a run jumps straight past both.
+        self.assertEqual(
+            stage(harness.WRAPUP_TURN, harness.HARD_ELAPSED_SEC, 0), "hard"
+        )
+        # The hard turn budget fits one day's Groq quota at the slimmed
+        # request size (~4.3k charged tokens/turn).
+        self.assertLess(harness.HARD_TURN * 4300, 200_000)
+
+    async def test_checkpoint_wrapup_hard_injected_in_order(self) -> None:
+        """Multi-turn run: checkpoint, then wrap-up, then tools off."""
+        model = ScriptedModel(
+            [
+                _tool_reply("ls"),
+                _tool_reply("ls project"),
+                _tool_reply("ls templates"),
+                _tool_reply("ls output"),
+                _reply("Summary: deliverable written and verified."),
+            ]
+        )
+        old_model = harness.choose_model
+        old = (
+            harness.CHECKPOINT_TURN,
+            harness.WRAPUP_TURN,
+            harness.HARD_TURN,
+        )
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        harness.CHECKPOINT_TURN = 2
+        harness.WRAPUP_TURN = 3
+        harness.HARD_TURN = 4
+        try:
+            session = FakeSession()
+            session.instruction = (
+                f"Write your deliverable to `{DELIVERABLE}`."
+            )
+            # exec order: tool, tool, checkpoint check, tool, wrapup
+            # check, tool, hard check. Deliverable missing at checkpoint
+            # and wrap-up, present by the hard stop.
+            session.exec_outputs = [
+                "ok\n", "ok\n", "MISSING\n", "ok\n", "MISSING\n",
+                "ok\n", "OK\n",
+            ]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old_model
+            (
+                harness.CHECKPOINT_TURN,
+                harness.WRAPUP_TURN,
+                harness.HARD_TURN,
+            ) = old
+        self.assertIn("Summary: deliverable written", final)
+        # Checkpoint order rides the 3rd request, wrap-up the 4th,
+        # budget-exhausted the 5th; none of them earlier.
+        req3 = str(model.seen_messages[2][-1].get("content", ""))
+        self.assertIn("Budget checkpoint", req3)
+        self.assertIn("FIRST COMPLETE", req3)
+        self.assertIn(DELIVERABLE, req3)
+        req4 = str(model.seen_messages[3][-1].get("content", ""))
+        self.assertIn("WRAP-UP", req4)
+        self.assertIn("Stop exploring", req4)
+        req5 = str(model.seen_messages[4][-1].get("content", ""))
+        self.assertIn("Budget exhausted", req5)
+        # Tools stay on through wrap-up, off at the hard stop.
+        self.assertEqual(
+            model.seen_tool_choices, ["auto", "auto", "auto", "auto", "none"]
+        )
+        # Each stage logged once with the deliverable state.
+        stage_logs = [log for log in session.logs if "budget stage" in log]
+        self.assertEqual(len(stage_logs), 3)
+        self.assertIn("deliverable=missing", stage_logs[0])
+        self.assertIn("deliverable=ok", stage_logs[2])
+
+    async def test_token_budget_forces_wrapup(self) -> None:
+        """Charged tokens alone (few turns) must trigger wrap-up."""
+        model = ScriptedModel(
+            [_tool_reply("ls"), _tool_reply("ls output"), _reply("Done.")]
+        )
+        old_model = harness.choose_model
+        old_tokens = harness.WRAPUP_TOKENS
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        harness.WRAPUP_TOKENS = 15  # one reply charges 10 in + 10 out
+        try:
+            session = FakeSession()
+            session.exec_outputs = ["ok\n", "MISSING\n", "ok\n", "OK\n"]
+            final = await harness.solve(session)  # type: ignore[arg-type]
+        finally:
+            harness.choose_model = old_model
+            harness.WRAPUP_TOKENS = old_tokens
+        self.assertEqual(final, "Done.")
+        req2 = str(model.seen_messages[1][-1].get("content", ""))
+        self.assertIn("WRAP-UP", req2)
+
+    def test_system_prompt_planning_discipline(self) -> None:
+        # Run #12 explored for ~47 turns without writing anything.
+        self.assertIn("do not re-read task.md", harness.SYSTEM)
+        self.assertIn("batch independent inspections", harness.SYSTEM)
+        self.assertIn("Never read the same file twice", harness.SYSTEM)
+        self.assertIn("first complete version", harness.SYSTEM)
 
 
 if __name__ == "__main__":

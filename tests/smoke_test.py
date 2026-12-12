@@ -231,14 +231,15 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("model_base_url", cfg)
         self.assertIn("serve.py", str(cfg["serve"]))
         self.assertIn("requirements.txt", str(cfg["install"]))
-        # Groq free tier: prompt budget + output cap must stay under the
-        # 8,000 single-request ceiling or every late turn 413s (run #10).
-        self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "2048")
-        self.assertEqual(cfg["env"]["PROMPT_TOKEN_BUDGET"], "5500")
+        # Groq free tier: prompt budget + output cap must stay well
+        # under the 8,000 single-request ceiling or every late turn
+        # 413s (run #10) / monopolises the per-minute window (run #12).
+        self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "1536")
+        self.assertEqual(cfg["env"]["PROMPT_TOKEN_BUDGET"], "4500")
         self.assertLessEqual(
             int(cfg["env"]["MAX_OUTPUT_TOKENS"])
             + int(cfg["env"]["PROMPT_TOKEN_BUDGET"]),
-            7600,
+            6200,
         )
 
     def test_required_files_and_license_headers(self) -> None:
