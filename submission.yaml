@@ -21,16 +21,21 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# Request sizing for Groq's free tier (dev-run #10). Groq counts a
-# request as prompt tokens + max_completion_tokens against the 8,000
-# tokens/min limit, so one request over 8,000 is rejected with 413 and
-# waiting never helps: run #10 died at prompt ~8700 + cap 4096 = 12806.
-# PROMPT_TOKEN_BUDGET 5500 + MAX_OUTPUT_TOKENS 2048 = 7548 stays under
-# the ceiling with margin. (History: 32000 -> 4096 after run #6, where
+# Request sizing for Groq's free tier (dev-runs #10 and #12). Groq
+# counts a request as prompt tokens + max_completion_tokens against
+# the 8,000 tokens/min limit, so one request over 8,000 is rejected
+# with 413 and waiting never helps: run #10 died at prompt ~8700 +
+# cap 4096 = 12806. The first fix (5500 + 2048 = 7548) stayed under
+# the ceiling but monopolised the per-minute window -- run #12 ate
+# 223 rate-limit waits, worked ~47 turns over the full 6 h job limit
+# and was killed with no deliverable on disk. Cut again to
+# 4500 + 1536 = 6036: window headroom so turns pace faster, and
+# ~4.3k charged tokens/turn so the harness's 40-turn hard budget
+# fits the 200k/day cap. (History: 32000 -> 4096 after run #6, where
 # a 32000-token reply at ~4 tok/s needed 2+ hours and the 1800 s wall
 # killed it on every attempt; replies cut by the cap are continued by
 # the harness nudge, so capping costs turns, not work.) The harness
 # defaults match; these env values are what the evaluator applies.
 env:
-  MAX_OUTPUT_TOKENS: "2048"
-  PROMPT_TOKEN_BUDGET: "5500"
+  MAX_OUTPUT_TOKENS: "1536"
+  PROMPT_TOKEN_BUDGET: "4500"

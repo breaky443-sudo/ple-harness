@@ -411,3 +411,15 @@ PASS in 0.58s
   - **预防**：system prompt 加工具参数纪律（参数 <~1000 字符、单次一小块、长参数有被拒/截断风险、大文件分块、one-liner 查二进制）；bash/write_file 工具描述同步短参数提醒。
 - **验证**：test_harness_guards.py **31/31**（新增 4：流式错误保留 partial、错误分类、坏 JSON 喂观察+升温恢复且只执行好调用、耗尽 3 次放弃且观察升级到最简形式）；smoke 6/6；test_groq_proxy.py 12 过（2 skip，同前沙箱原因）；py_compile + YAML 校验全过。没调真 Groq、没触发 workflow、submission.yaml 未动。
 - 待传文件：harness.py、tests/test_harness_guards.py、PROGRESS.md。传完触发 dev-run #12。
+
+## Step 13 — dev-run #12 结果与收尾纪律修复（2026-12-12）
+
+- **dev-run #12（run 48764723778，2026-12-11 18:33 CST 触发）跑满 GitHub Actions 6 小时上限被取消，无分数、无 artifacts、无 results.json，agent 日志也没导出**（被杀时还没轮到导出步骤）。代理日志是唯一证据：48 次成功响应（含 1 次探活，即模型走了约 **47 轮**，远超 #11 的 6 轮——坏 JSON 恢复修复生效），但中间夹了 **223 次 429 等待**，尾部等待顶格 120 秒反复出现；最后一次成功在日志第 400/423 行。它一直在推进，只是每轮被限流拖到几分钟，且始终没写交付物，6 小时一到全丢。
+- **诊断**：① 请求体积 7548 虽在 8000 天花板下，但几乎独占整个分钟窗口，每轮都要等窗口排空；当天 200k 额度中途耗尽后等待更长。② harness 没有轮次/时间预算和早 checkpoint——探索无限期进行，交付永远排在「再看一个文件」后面。③ workflow job timeout 是平台上限 360 分钟，取消时 upload 步骤根本没机会跑，保底导出形同虚设（upload 本来有 `if: always()`，但 job 级取消不给它机会；validate 步骤还没有 always）。
+- **修复（本地提交，待传）**：
+  - **收尾纪律**：三时钟预算（轮次/墙钟/已扣 token，缓存输入不计），任一先到先触发。**第 14 轮 checkpoint**：强制先写一版完整交付文件 + 打 submission.zip + 验证，之后增量更新、每次改完重打 zip；**第 30 轮或 2 小时或 150k token 收尾**：停止探索，只写文件/打包/验证/总结；**第 40 轮或 2.5 小时或 185k token 硬停**：关工具，只收总结，盘上有什么算什么。每个阶段触发时先在盘上核交付物状态（一次 exec，不花模型轮次），指令里点名真实状态；阶段只触发一次并记日志。阈值可经 env（PLE_CHECKPOINT_TURN 等）覆盖——最终评测的赞助模型不限流如 Groq 免费层，届时可放宽。已有的交付完整性守卫保留，与收尾流程衔接（收尾指令明确要求 zip 逐个列文件、验证 namelist）。
+  - **保底导出**：workflow 分层限时——任务步 `timeout-minutes: 175`（harness 自己 2.5 小时硬停，这步只兜 kit/verifier 挂死）、validate 步加 `if: always()` + 15 分钟（任务步超时/失败后仍尝试 `kit artifacts --from` 导入已有部分成果，`|| true` 保证部分导入不红 job）、upload 步已有 `if: always()` + 10 分钟、job timeout 360 → **215 分钟**（容纳 setup+175+15+10，远离平台取消线）。步级超时后 always 步骤能跑，这是与 #12 的本质区别。
+  - **请求瘦身**：prompt 预算 5500 → **4500**，输出上限 2048 → **1536**，合计 7548 → **6036**（天花板下约 25% 余量，窗口转得快些；每轮扣费约 5.2k → 4.3k，40 轮硬预算 ≈172k 装得进 200k/天）。代价是历史空间：固定成本约 3100 估算 token（system ~520 + instruction ~2300 + tools ~280），只剩约 1400 给工具历史，旧结果更早被 stub，模型需用 bash 按需拉细节——刻意的取舍，#12 证明用不上的上下文一文不值。输出 1536 仍够推理（#10 探索轮平均约 310）+ 短参数代码轮，截断有续写 nudge。submission.yaml env 同步改（只动 env + 注释，model_api 没动），smoke 断言同步。探活请求 max_completion_tokens 4096 → 1024，不再白吃分钟窗口拖慢第一轮。
+  - **轮次效率**：system prompt 加规划纪律——instruction 已含完整任务规格、**不要重读 task.md**（#10/#11 都白读一轮）；先定计划、独立检查批量进一条 bash 打印紧凑摘要；同一文件不读两次，上下文被裁只拉需要的行；第 14 轮前写出第一版完整交付物。
+- **验证**：test_harness_guards.py **35/35**（新增 4：预算阶段阈值三时钟、checkpoint→wrapup→硬停注入顺序与工具开关、token 预算单独触发收尾、system prompt 规划纪律）；smoke 6/6（env 断言更新为 1536/4500、合计 ≤6200）；test_groq_proxy.py 12 过（2 skip，沙箱原因同前）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
+- 待传文件：harness.py、submission.yaml、.github/workflows/dev-run.yml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。传完触发 dev-run #13（今天额度已刷新）。
