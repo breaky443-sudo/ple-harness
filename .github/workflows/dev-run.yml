@@ -63,11 +63,16 @@
 # submission's (now populated) artifacts/.
 #
 # Limits to know: one task at a time (default_trials floors at 1 on a 4-CPU
-# runner); the harness may take minutes on Groq instead of hours, but the
-# job timeout stays 360 min (GitHub max) as a safety net. Results land in
-# $RUNNER_TEMP/runs/ and artifacts/ and are uploaded as workflow artifacts;
-# artifacts/ must still be committed to the repo (from the downloaded
-# workflow artifact) before submission.
+# runner). Dev-run #12 ran the full 360 min job limit (GitHub max) under
+# Groq rate-limit pacing and was cancelled with NOTHING exported -- the
+# upload step never got to run. So the timeouts are now layered well
+# under the platform limit: the harness itself hard-stops at 40 turns /
+# 2.5 h / 185k tokens, the task step times out at 175 min, and the
+# validate + upload steps run with `if: always()` inside a 215 min job
+# timeout, so a timed-out task still exports whatever artifacts and
+# logs exist. Results land in $RUNNER_TEMP/runs/ and artifacts/ and are
+# uploaded as workflow artifacts; artifacts/ must still be committed to
+# the repo (from the downloaded workflow artifact) before submission.
 name: dev-run
 on:
   workflow_dispatch: # manual trigger only; never runs on push
@@ -81,7 +86,7 @@ on:
 jobs:
   dev-run:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 215
     steps:
       - uses: actions/checkout@v4
 
@@ -145,7 +150,9 @@ jobs:
       - name: Preflight probe (harness-shaped request, must return a tool call)
         run: |
           # Same shape harness.py sends: model gpt-oss-120b, reasoning_effort
-          # high, max_completion_tokens 4096, tools bash/read_file/write_file.
+          # high, tools bash/read_file/write_file. max_completion_tokens is
+          # only 1024 (the harness cap is 1536): the probe counts against
+          # Groq's 8k/min window, and a fat probe delays the first real turn.
           # The proxy rewrites the model to openai/gpt-oss-120b and forwards
           # to Groq; the local Authorization header is ignored by the proxy.
           # A 429 means the free tier's 8k tokens/min is busy: honour
@@ -165,7 +172,7 @@ jobs:
                   "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}],
               "tool_choice": "auto",
               "reasoning_effort": "high",
-              "max_completion_tokens": 4096,
+              "max_completion_tokens": 1024,
           }
           req = urllib.request.Request(
               "http://127.0.0.1:8080/v1/chat/completions",
@@ -205,6 +212,11 @@ jobs:
           EOF
 
       - name: Run one dev task
+        # 175 min: the harness hard-stops itself at 2.5 h, so this only
+        # fires if the kit/verifier hangs after the agent finished. A
+        # step timeout (unlike the 360 min job limit that ate run #12)
+        # still lets the always() validate/upload steps export results.
+        timeout-minutes: 175
         run: |
           # HF_TOKEN comes from the repo secret; MODEL_PROXY_URL points at
           # the local Groq proxy. MODEL_PROXY_KEY is a dummy: the proxy
@@ -227,6 +239,12 @@ jobs:
           cat "$RUN_OUT/results.json"
 
       - name: Validate exported artifacts
+        # always(): even if the task step timed out or failed, import
+        # whatever partial artifacts exist (kit artifacts --from merges
+        # what is there; || true below keeps a partial import from
+        # failing the job) so the upload step can preserve them.
+        if: always()
+        timeout-minutes: 15
         run: |
           # --from imports this run's artifacts into the submission's
           # artifacts/ (the kit's own import path, same merge logic as
@@ -241,6 +259,7 @@ jobs:
 
       - name: Upload run outputs
         if: always()
+        timeout-minutes: 10
         uses: actions/upload-artifact@v4
         with:
           name: dev-run-${{ inputs.task }}
