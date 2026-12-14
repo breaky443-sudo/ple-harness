@@ -15,7 +15,8 @@
 """Tests for groq_proxy.py. Stdlib only, no network, no key.
 
 A fake Groq server (local HTTP) records what the proxy forwards, so the
-model rewrite, judge-suffix rewrite, 429 retry and SSE passthrough can be
+model rewrite, judge-suffix rewrite, 429 passthrough (the proxy retries
+nothing -- run #13), request-budget backstop and SSE passthrough can be
 verified without a real Groq key or any outbound call.
 
 Run:  python3 tests/test_groq_proxy.py -v
@@ -196,28 +197,64 @@ class GroqProxyTests(unittest.TestCase):
             _sse_chunk("Hello ") + _sse_chunk("world") + b"data: [DONE]\n\n",
         )
 
-    def test_429_retried_then_success(self) -> None:
-        """Two 429s (Retry-After: 0) then 200: client sees 200, 3 upstream calls."""
+    def test_429_passed_through_without_retry(self) -> None:
+        """A 429 goes straight back, Retry-After forwarded, 1 upstream call.
+
+        Run #13: proxy retries capped a hours-long daily-quota
+        Retry-After at 120 s and burned requests until the step
+        timeout killed the run. The harness is the single retry
+        owner now; the proxy must not amplify attempts.
+        """
         self.fake.mode = "429-then-ok"
+        req = urllib.request.Request(
+            self.proxy_url,
+            data=json.dumps(
+                {"model": "gpt-oss-120b",
+                 "messages": [{"role": "user", "content": "hi"}]}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(ctx.exception.code, 429)
+        # Groq's own wait reaches the harness unmodified.
+        self.assertEqual(ctx.exception.headers.get("Retry-After"), "0")
+        self.assertEqual(len(self.fake.requests), 1)
+
+    def test_request_budget_counts_attempts_and_stops(self) -> None:
+        """Budget of 2 against always-429: 2 upstream calls, then local 400.
+
+        Post-2026-12-14 Groq allows 100 requests/day/model; every
+        attempt must count against the budget, and exhaustion must be
+        a recognisable 400 so the harness stops gracefully instead of
+        looping. The proxy itself never retries, so each post here is
+        exactly one upstream attempt.
+        """
+        self.fake.mode = "always-429"
+        self.proxy.request_budget = 2
+        for _ in range(2):
+            status, _ = _post(
+                self.proxy_url,
+                {"model": "gpt-oss-120b", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(status, 429)
+        self.assertEqual(len(self.fake.requests), 2)
+        self.assertEqual(self.proxy.requests_used, 2)
+        # A further request is refused locally, no upstream call.
         status, body = _post(
             self.proxy_url,
             {"model": "gpt-oss-120b", "messages": [{"role": "user", "content": "hi"}]},
         )
-        self.assertEqual(status, 200)
-        self.assertIn(b"Hello ", body)
-        self.assertIn(b"world", body)
-        self.assertEqual(len(self.fake.requests), 3)
+        self.assertEqual(status, 400)
+        self.assertIn(b"request_budget_exhausted", body)
+        self.assertEqual(len(self.fake.requests), 2)
 
-    def test_429_exhausted_returns_429(self) -> None:
-        """A 429 that survives all retries is passed through as a real 429."""
-        self.fake.mode = "always-429"
-        status, _ = _post(
-            self.proxy_url,
-            {"model": "gpt-oss-120b", "messages": [{"role": "user", "content": "hi"}]},
-        )
-        self.assertEqual(status, 429)
-        # 1 initial attempt + MAX_RETRIES retries.
-        self.assertEqual(len(self.fake.requests), groq_proxy.MAX_RETRIES + 1)
+    def test_request_budget_zero_is_unlimited(self) -> None:
+        self.proxy.request_budget = 0
+        for _ in range(3):
+            self.proxy.claim_upstream_request()
+        self.assertEqual(self.proxy.requests_used, 3)
 
     def test_models_endpoint_is_local(self) -> None:
         """GET /v1/models is answered by the proxy itself, no Groq call."""
@@ -307,20 +344,6 @@ class BindTests(unittest.TestCase):
         proxy = self._serve("127.0.0.1")
         with self.assertRaises(urllib.error.URLError):
             self._get_models(ip, proxy.server_address[1])
-
-
-class RetryAfterTests(unittest.TestCase):
-    def test_parses_seconds(self) -> None:
-        self.assertEqual(groq_proxy._retry_after_seconds({"Retry-After": "30"}), 30.0)
-        self.assertEqual(groq_proxy._retry_after_seconds({"retry-after": "0"}), 0.0)
-
-    def test_missing_or_garbage_is_none(self) -> None:
-        self.assertIsNone(groq_proxy._retry_after_seconds({}))
-        self.assertIsNone(
-            groq_proxy._retry_after_seconds({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})
-        )
-        self.assertIsNone(groq_proxy._retry_after_seconds(None))
-        self.assertIsNone(groq_proxy._retry_after_seconds({"Retry-After": "-5"}))
 
 
 if __name__ == "__main__":

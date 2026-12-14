@@ -41,7 +41,15 @@ Covers the two failures that cost dev-run #6 its score:
 * the turn/time/token budgets (run #12): ~47 throttled turns over the
   full 6 h job limit, killed with no deliverable on disk. The loop
   must force an early checkpoint deliverable, then wrap-up, then a
-  hard stop with tools off -- whichever clock runs out first.
+  hard stop with tools off -- whichever clock runs out first;
+* the single-retry-owner deadline discipline (run #13): layered
+  retry waits blocked single turns for tens of minutes, the hard
+  stop never got checked, and the step timeout killed the run with
+  nothing exported. Every wait and call is bounded by the hard
+  deadline, a long Retry-After (dead daily quota) stops gracefully
+  instead of being waited out, attempts are budgeted against the
+  100 requests/day cap, and requests are paced against the
+  per-minute window instead of eating a 429 every turn.
 """
 
 import asyncio
@@ -54,6 +62,11 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+# Pacing sleeps are real seconds against the per-minute window; the
+# guard tests exercise logic, not wall time, so default it off here.
+# The pacing tests opt back in explicitly.
+os.environ.setdefault("PLE_PACE_TPM", "0")
 
 import harness  # noqa: E402
 
@@ -418,9 +431,11 @@ class PromptBudgetTests(unittest.IsolatedAsyncioTestCase):
         # (run #10: ~8700 + 4096 = 12806 requested, limit 8000). Run
         # #12 added the second lesson: a near-ceiling request (7548)
         # monopolises the per-minute window and every turn waits on
-        # 429s, so the pair now sits ~25% under the ceiling.
+        # 429s. Run #13 added the third: 6036 still hit the 200k/day
+        # cap at ~34 turns, so the pair sits at 5480 and the token
+        # budget counts requested size.
         self.assertLessEqual(
-            harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS, 6200
+            harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS, 5600
         )
         # The output cap still leaves room for reasoning + a code turn.
         self.assertGreaterEqual(harness.MAX_OUTPUT_TOKENS, 1024)
@@ -817,8 +832,10 @@ class ShrinkRetryTests(unittest.IsolatedAsyncioTestCase):
         # Prompt estimate is logged before every request.
         self.assertTrue(any(log.startswith("request: turn") for log in session.logs))
 
-    async def test_413_exhaustion_gives_up(self) -> None:
-        """A request that stays too large must not loop forever."""
+    async def test_413_exhaustion_stops_gracefully(self) -> None:
+        """A request that stays too large must not loop forever -- and
+        must end normally so the kit still exports the checkpoint,
+        not raise into a harness error (run #13 exported nothing)."""
         calls = {"n": 0}
 
         class AlwaysTooLargeModel:
@@ -830,11 +847,12 @@ class ShrinkRetryTests(unittest.IsolatedAsyncioTestCase):
         harness.choose_model = lambda: AlwaysTooLargeModel()  # type: ignore[assignment]
         try:
             session = FakeSession()
-            with self.assertRaises(_FakeTooLargeError):
-                await harness.solve(session)  # type: ignore[arg-type]
+            final = await harness.solve(session)  # type: ignore[arg-type]
         finally:
             harness.choose_model = old
         self.assertEqual(calls["n"], harness.MAX_SHRINK_RETRIES + 1)
+        self.assertIn("Run stopped early", final)
+        self.assertIn("413 shrink retries exhausted", final)
 
 
 class _FakeBadToolJsonError(Exception):
@@ -917,8 +935,10 @@ class BadToolJsonRecoveryTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def test_bad_json_exhaustion_gives_up_bounded(self) -> None:
-        """A model stuck on bad JSON must not burn retries forever."""
+    async def test_bad_json_exhaustion_stops_gracefully_bounded(self) -> None:
+        """A model stuck on bad JSON must not burn retries forever --
+        and exhaustion ends normally (checkpoint exportable), not as
+        a raised harness error."""
         calls = {"n": 0}
         seen_messages: list[list[dict]] = []
         seen_temperatures: list[float | None] = []
@@ -934,12 +954,13 @@ class BadToolJsonRecoveryTests(unittest.IsolatedAsyncioTestCase):
         harness.choose_model = lambda: AlwaysBadModel()  # type: ignore[assignment]
         try:
             session = FakeSession()
-            with self.assertRaises(_FakeBadToolJsonError):
-                await harness.solve(session)  # type: ignore[arg-type]
+            final = await harness.solve(session)  # type: ignore[arg-type]
         finally:
             harness.choose_model = old
-        # Initial attempt + bounded recovery re-asks, then give up.
+        # Initial attempt + bounded recovery re-asks, then stop.
         self.assertEqual(calls["n"], harness.MAX_BAD_TOOL_JSON_RETRIES + 1)
+        self.assertIn("Run stopped early", final)
+        self.assertIn("bad tool-call JSON", final)
         self.assertEqual(seen_temperatures, [0.2, 0.3, 0.4, 0.4])
         # One observation, escalated in place to the simplest-call form.
         observations = [
@@ -972,13 +993,25 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stage(1, harness.HARD_ELAPSED_SEC, 0), "hard")
         self.assertEqual(stage(1, 0, harness.WRAPUP_TOKENS), "wrapup")
         self.assertEqual(stage(1, 0, harness.HARD_TOKENS), "hard")
+        # Attempt clock (100 requests/day from 2026-12-14): retries
+        # count, so a retry-heavy run wraps up on attempts alone.
+        self.assertEqual(
+            stage(1, 0, 0, harness.WRAPUP_ATTEMPTS), "wrapup"
+        )
+        self.assertEqual(stage(1, 0, 0, harness.HARD_ATTEMPTS), "hard")
         # Hard outranks wrapup when a run jumps straight past both.
         self.assertEqual(
             stage(harness.WRAPUP_TURN, harness.HARD_ELAPSED_SEC, 0), "hard"
         )
-        # The hard turn budget fits one day's Groq quota at the slimmed
-        # request size (~4.3k charged tokens/turn).
-        self.assertLess(harness.HARD_TURN * 4300, 200_000)
+        # Request accounting for a full run fits the day: workflow
+        # probe (<= 3) + harness attempts + 1 summary call stays
+        # inside the proxy's 85 backstop and the 100/day cap.
+        self.assertLessEqual(3 + harness.HARD_ATTEMPTS + 1, 85)
+        # Token accounting at requested size: hard stop fires before
+        # the 200k/day wall even if every turn requests the full pair.
+        pair = harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS
+        self.assertLess(harness.HARD_TOKENS, 200_000)
+        self.assertLess(harness.HARD_TOKENS + pair, 200_000)
 
     async def test_checkpoint_wrapup_hard_injected_in_order(self) -> None:
         """Multi-turn run: checkpoint, then wrap-up, then tools off."""
@@ -1070,6 +1103,212 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Never read the same file twice", harness.SYSTEM)
         self.assertIn("first complete version", harness.SYSTEM)
 
+
+
+class _FakeBudgetExhaustedError(Exception):
+    """Stands in for the proxy's local 400 request-budget refusal."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Error code: 400 - {'error': {'message': 'groq request budget "
+            "exhausted: 85/85 upstream attempts used this run', "
+            "'type': 'request_budget_exhausted'}}"
+        )
+        self.status_code = 400
+
+
+class DeadlineRetryTests(unittest.IsolatedAsyncioTestCase):
+    """Run #13: layered retry waits blocked turns for tens of minutes,
+    the hard stop never got checked, step timeout killed the run with
+    nothing exported. One retry owner, deadline-bounded waits/calls,
+    quota-wall graceful stop, attempt budget, proactive pacing."""
+
+    def _patch_sleep(self) -> list[float]:
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        old = harness._sleep
+        harness._sleep = fake_sleep  # type: ignore[assignment]
+        self.addCleanup(setattr, harness, "_sleep", old)
+        return sleeps
+
+    def _patch_model(self, model: object) -> None:
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        self.addCleanup(setattr, harness, "choose_model", old)
+
+    async def test_quota_wall_stops_gracefully_without_retry(self) -> None:
+        """Retry-After in hours = dead daily quota: stop, do not wait."""
+        calls = {"n": 0}
+
+        class QuotaWallModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
+                calls["n"] += 1
+                raise _FakeRateLimitError("3600")
+
+        sleeps = self._patch_sleep()
+        self._patch_model(QuotaWallModel())
+        session = FakeSession()
+        session.exec_outputs = ["OK\n"]  # deliverable present on disk
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(calls["n"], 1)  # no retry burned
+        self.assertEqual(sleeps, [])  # and no wait served
+        self.assertIn("quota wall", final)
+        self.assertIn("is ok", final)
+
+    async def test_retry_wait_exceeding_deadline_stops_gracefully(self) -> None:
+        """A wait that does not fit the remaining budget is not served."""
+        calls = {"n": 0}
+
+        class WindowModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
+                calls["n"] += 1
+                raise _FakeRateLimitError("120")  # window, not quota wall
+
+        sleeps = self._patch_sleep()
+        self._patch_model(WindowModel())
+        old_hard = harness.HARD_ELAPSED_SEC
+        harness.HARD_ELAPSED_SEC = 300.0  # 60 s before the reserve
+        self.addCleanup(setattr, harness, "HARD_ELAPSED_SEC", old_hard)
+        session = FakeSession()
+        session.exec_outputs = ["OK\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(sleeps, [])
+        self.assertIn("exceeds the remaining session budget", final)
+
+    async def test_transient_retries_bounded_then_graceful(self) -> None:
+        """Short 429s retry at most MAX_TRANSIENT_RETRIES, then stop."""
+        calls = {"n": 0}
+
+        class AlwaysLimitedModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
+                calls["n"] += 1
+                raise _FakeRateLimitError("0")
+
+        sleeps = self._patch_sleep()
+        self._patch_model(AlwaysLimitedModel())
+        session = FakeSession()
+        session.exec_outputs = ["MISSING\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(calls["n"], harness.MAX_TRANSIENT_RETRIES + 1)
+        self.assertEqual(sleeps, [5.0, 15.0, 30.0])
+        self.assertIn("transient model failures exhausted", final)
+
+    async def test_proxy_budget_refusal_stops_gracefully(self) -> None:
+        """The proxy's 85-attempt backstop ends the run, not crashes it."""
+        calls = {"n": 0}
+
+        class BudgetModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
+                calls["n"] += 1
+                raise _FakeBudgetExhaustedError()
+
+        self._patch_sleep()
+        self._patch_model(BudgetModel())
+        session = FakeSession()
+        session.exec_outputs = ["OK\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("request budget exhausted", final)
+        self.assertIn("is ok", final)
+
+    async def test_attempt_budget_forces_wrapup_then_hard(self) -> None:
+        """Attempts (retries included) are a budget clock of their own."""
+        model = ScriptedModel(
+            [
+                _tool_reply("ls"),
+                _tool_reply("ls project"),
+                _tool_reply("ls output"),
+                _reply("Summary."),
+            ]
+        )
+        self._patch_model(model)
+        old = (harness.WRAPUP_ATTEMPTS, harness.HARD_ATTEMPTS)
+        harness.WRAPUP_ATTEMPTS = 2
+        harness.HARD_ATTEMPTS = 3
+        self.addCleanup(
+            lambda: setattr(harness, "WRAPUP_ATTEMPTS", old[0])
+        )
+        self.addCleanup(lambda: setattr(harness, "HARD_ATTEMPTS", old[1]))
+        session = FakeSession()
+        # exec order: tool, tool, wrapup check, tool, hard check.
+        session.exec_outputs = ["ok\n", "ok\n", "MISSING\n", "ok\n", "OK\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(final, "Summary.")
+        req3 = str(model.seen_messages[2][-1].get("content", ""))
+        self.assertIn("WRAP-UP", req3)
+        req4 = str(model.seen_messages[3][-1].get("content", ""))
+        self.assertIn("Budget exhausted", req4)
+        self.assertEqual(
+            model.seen_tool_choices, ["auto", "auto", "auto", "none"]
+        )
+
+    def test_pace_interval_scales_with_request_size(self) -> None:
+        pair = harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS
+        interval = harness._pace_interval_sec(pair, 8_000.0)
+        self.assertAlmostEqual(interval, 43.1, places=1)
+        self.assertEqual(harness._pace_interval_sec(pair, 0.0), 0.0)
+        self.assertEqual(harness._pace_interval_sec(100_000, 8_000.0), 75.0)
+        self.assertEqual(harness._pace_interval_sec(10, 8_000.0), 10.0)
+
+    async def test_pacing_spaces_calls_against_window(self) -> None:
+        """Second call waits for the per-minute window, deadline-capped."""
+        model = ScriptedModel([_tool_reply("ls"), _reply("Done.")])
+        sleeps = self._patch_sleep()
+        self._patch_model(model)
+        old_env = os.environ.get("PLE_PACE_TPM")
+        os.environ["PLE_PACE_TPM"] = "8000"
+        self.addCleanup(
+            lambda: os.environ.__setitem__("PLE_PACE_TPM", old_env or "0")
+        )
+        session = FakeSession()
+        session.exec_outputs = ["ok\n", "OK\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(final, "Done.")
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreater(sleeps[0], 10.0)
+        self.assertLess(sleeps[0], 75.0)
+        self.assertTrue(any("pacing:" in log for log in session.logs))
+
+    async def test_deadline_gate_forces_summary_only(self) -> None:
+        """Inside the summary reserve, no new tool turn may start."""
+        model = ScriptedModel([_reply("Summary only.")])
+        self._patch_model(model)
+        old_hard = harness.HARD_ELAPSED_SEC
+        harness.HARD_ELAPSED_SEC = 100.0  # already inside the 240 s reserve
+        self.addCleanup(setattr, harness, "HARD_ELAPSED_SEC", old_hard)
+        session = FakeSession()
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(final, "Summary only.")
+        self.assertEqual(model.seen_tool_choices, ["none"])
+        req1 = str(model.seen_messages[0][-1].get("content", ""))
+        self.assertIn("Time budget exhausted", req1)
+
+    async def test_call_timeout_stops_gracefully(self) -> None:
+        """A hung generation cannot block the session clock (run #13)."""
+
+        class HangingModel:
+            async def complete(self, messages, tools, tool_choice, timeout, max_tokens=None, temperature=None):
+                await asyncio.sleep(5)
+                return _reply("too late")
+
+        self._patch_model(HangingModel())
+        old = (harness.HARD_ELAPSED_SEC, harness.SUMMARY_RESERVE_SEC)
+        harness.HARD_ELAPSED_SEC = 0.3
+        harness.SUMMARY_RESERVE_SEC = 0.1
+        self.addCleanup(
+            lambda: setattr(harness, "HARD_ELAPSED_SEC", old[0])
+        )
+        self.addCleanup(
+            lambda: setattr(harness, "SUMMARY_RESERVE_SEC", old[1])
+        )
+        session = FakeSession()
+        session.exec_outputs = ["OK\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertIn("exceeded the session deadline", final)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
