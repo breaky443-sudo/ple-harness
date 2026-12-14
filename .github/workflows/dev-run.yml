@@ -22,26 +22,30 @@
 # GROQ_API_KEY. submission.yaml is NOT modified: the google-cloud config
 # stays exactly as committed.
 #
-# Groq free tier (read from Groq's docs 2026-11-30): each free model gets
-# 30 RPM / 1,000 RPD / 8,000 TPM / 200,000 TPD per organisation, no card
-# needed. A report dated 2026-12-08 says from 2026-12-14 this drops to
-# 10 RPM / 100 RPD with the token caps unchanged -- re-verify on the
-# console Limits page once the key exists. Only three chat models are free
-# (openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b); the Llama
-# 70B / Qwen 32B models were shut down in 2026, do not use them.
+# Groq free tier: 30 RPM / 1,000 RPD / 8,000 TPM / 200,000 TPD per
+# organisation until 2026-12-13; from 2026-12-14 (Groq's 2026-12-01
+# rate-limit email, re-checked 2026-12-13) it is 10 RPM / 100 RPD
+# with token caps unchanged. The request count is therefore a hard
+# budget too: run #13's three retry layers (proxy, OpenAI client,
+# harness) waited 10,246 s in the proxy alone and burned attempts
+# until the step timeout killed it with nothing exported. Now the
+# harness is the single retry owner (proxy and client retry
+# nothing), attempts are budgeted (probe <= 3 + harness <= 78 + 1
+# summary = <= 82), and the proxy's 85-attempt cap is a backstop
+# inside the 100/day limit. Only three chat models are free
+# (openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b); the
+# Llama 70B / Qwen 32B models were shut down in 2026, do not use them.
 #
-# Token budget for one full dev run (from run #8's llama-server.log):
-# ~15 requests, prompts 2.4k -> 13k tokens, ~120k input tokens total
-# without caching; output is capped at 4096 tokens/turn by the harness,
-# so at most ~61k output. That is 130-190k tokens against the 200k/day
-# cap -- tight, but Groq's automatic prompt caching means the repeated
-# prefix of each turn does not count toward TPM/TPD, which is the margin.
-# A 13k-token prompt exceeds the 8k TPM, so 429s are expected on late
-# turns: the proxy retries them (Retry-After, max 3), the OpenAI client
-# retries 5 more times, and harness.solve() retries again honouring
-# Retry-After. The harness logs a running token total and warns at 150k.
-# If gpt-oss-120b's daily cap is hit, qwen/qwen3.8-27b has its own
-# 200k/day budget (per-model limits) -- a future fallback, not wired up.
+# Token budget for one full dev run: requests are sized 4200 prompt
+# + 1280 output cap = 5480, paced ~43 s apart against the 8k/min
+# window. Run #13 hit the 200k/day cap at ~34 turns of 6036-token
+# requests, so the daily cap is charged close to the requested size
+# and the harness counts requested tokens: wrap-up at 150k (~turn
+# 27), hard stop at 185k (~turn 34), both before the wall. Prompt
+# caching may help but cached=0 was common in runs #10/#13, so
+# nothing relies on it. If gpt-oss-120b's daily cap is hit,
+# qwen/qwen3.8-27b has its own 200k/day budget (per-model limits)
+# -- a future fallback, not wired up.
 #
 # Cost: $0. Public repo, free runner, free Groq key. GROQ_API_KEY is the
 # repo secret (free GroqCloud key, console.groq.com); HF_TOKEN is the repo
@@ -65,14 +69,19 @@
 # Limits to know: one task at a time (default_trials floors at 1 on a 4-CPU
 # runner). Dev-run #12 ran the full 360 min job limit (GitHub max) under
 # Groq rate-limit pacing and was cancelled with NOTHING exported -- the
-# upload step never got to run. So the timeouts are now layered well
-# under the platform limit: the harness itself hard-stops at 40 turns /
-# 2.5 h / 185k tokens, the task step times out at 175 min, and the
-# validate + upload steps run with `if: always()` inside a 215 min job
-# timeout, so a timed-out task still exports whatever artifacts and
-# logs exist. Results land in $RUNNER_TEMP/runs/ and artifacts/ and are
-# uploaded as workflow artifacts; artifacts/ must still be committed to
-# the repo (from the downloaded workflow artifact) before submission.
+# upload step never got to run. Dev-run #13 then died at this workflow's
+# own 175 min step timeout: layered retry waits blocked single turns
+# for tens of minutes, the harness hard stop never got checked, and no
+# artifacts or agent logs were exported. The timeouts are layered well
+# under the platform limit AND the harness now bounds every wait and
+# call by its own 2.5 h hard deadline (single retry owner, quota-wall
+# graceful stop), so it ends by itself with ~25 min of step margin for
+# the kit to score/export: task step 175 min, validate + upload with
+# `if: always()` inside a 215 min job timeout, so even a timed-out task
+# still exports whatever artifacts and logs exist. Results land in
+# $RUNNER_TEMP/runs/ and artifacts/ and are uploaded as workflow
+# artifacts; artifacts/ must still be committed to the repo (from the
+# downloaded workflow artifact) before submission.
 name: dev-run
 on:
   workflow_dispatch: # manual trigger only; never runs on push
@@ -126,6 +135,11 @@ jobs:
           fi
           export GROQ_API_KEY="${{ secrets.GROQ_API_KEY }}"
           export GROQ_PROXY_HOST=0.0.0.0
+          # From 2026-12-14 Groq's free tier is 100 requests/day/model
+          # (was 1,000): cap upstream attempts, retries included, at 85
+          # so one throttled run cannot burn the whole day (run #12
+          # waited out 223 rate-limit retries).
+          export GROQ_REQUEST_BUDGET=85
           nohup python3 groq_proxy.py > "$RUNNER_TEMP/groq-proxy.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/groq-proxy.pid"
           # Readiness = the proxy answers /v1/models locally (no Groq
@@ -151,13 +165,17 @@ jobs:
         run: |
           # Same shape harness.py sends: model gpt-oss-120b, reasoning_effort
           # high, tools bash/read_file/write_file. max_completion_tokens is
-          # only 1024 (the harness cap is 1536): the probe counts against
+          # only 1024 (the harness cap is 1280): the probe counts against
           # Groq's 8k/min window, and a fat probe delays the first real turn.
           # The proxy rewrites the model to openai/gpt-oss-120b and forwards
           # to Groq; the local Authorization header is ignored by the proxy.
-          # A 429 means the free tier's 8k tokens/min is busy: honour
-          # Retry-After and retry for up to 5 min. Any other error (400,
-          # connection failure, no tool call) fails immediately.
+          # The proxy retries nothing (run #13), so this probe owns its
+          # retries -- at most 3 attempts, because since 2026-12-14 every
+          # attempt spends one of the day's 100 requests (accounting:
+          # probe <= 3 + harness <= 78 + 1 summary = <= 82 < proxy cap 85).
+          # A short Retry-After is the minute window: wait and retry. A
+          # long one is a dead daily quota: fail fast instead of burning
+          # requests waiting it out. Any other error fails immediately.
           python3 - <<'EOF'
           import json, sys, time, urllib.request, urllib.error
           body = {
@@ -179,7 +197,7 @@ jobs:
               data=json.dumps(body).encode(),
               headers={"Content-Type": "application/json", "Authorization": "Bearer dummy-local-key"},
           )
-          deadline = time.time() + 300  # retry 429s for up to 5 minutes
+          deadline = time.time() + 300  # retry short 429s for up to 5 minutes
           attempt = 0
           while True:
               attempt += 1
@@ -189,12 +207,17 @@ jobs:
               except urllib.error.HTTPError as exc:
                   # 429 = Groq rate limit; honour Retry-After when present.
                   print(f"probe attempt {attempt}: HTTP {exc.code}")
-                  if exc.code == 429 and time.time() < deadline:
+                  if exc.code == 429 and attempt < 3 and time.time() < deadline:
                       retry_after = exc.headers.get("Retry-After")
                       try:
-                          wait = min(float(retry_after), 120) if retry_after else 15
+                          wait = float(retry_after) if retry_after else 15
                       except ValueError:
                           wait = 15
+                      if wait > 180:
+                          print(f"PROBE FAILED: Retry-After {wait:.0f}s means "
+                              "the daily quota is spent; not burning requests")
+                          sys.exit(1)
+                      wait = min(wait, 90)
                       print(f"rate limited, retrying in {wait:.0f}s ...")
                       time.sleep(wait)
                       continue
