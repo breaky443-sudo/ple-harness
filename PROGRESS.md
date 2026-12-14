@@ -423,3 +423,28 @@ PASS in 0.58s
   - **轮次效率**：system prompt 加规划纪律——instruction 已含完整任务规格、**不要重读 task.md**（#10/#11 都白读一轮）；先定计划、独立检查批量进一条 bash 打印紧凑摘要；同一文件不读两次，上下文被裁只拉需要的行；第 14 轮前写出第一版完整交付物。
 - **验证**：test_harness_guards.py **35/35**（新增 4：预算阶段阈值三时钟、checkpoint→wrapup→硬停注入顺序与工具开关、token 预算单独触发收尾、system prompt 规划纪律）；smoke 6/6（env 断言更新为 1536/4500、合计 ≤6200）；test_groq_proxy.py 12 过（2 skip，沙箱原因同前）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
 - 待传文件：harness.py、submission.yaml、.github/workflows/dev-run.yml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。传完触发 dev-run #13（今天额度已刷新）。
+
+## Step 14 — Groq 免费层 12-14 降额确认 + 请求预算守卫（2026-12-13）
+
+- **降额确认**：此前未证实的「12-14 起 10 RPM / 100 RPD」已核实——Groq 2026-12-01 邮件《GroqCloud rate limit update effective December 14》被多个独立来源引用（2026-12-13 复查），token 上限 8k TPM / 200k TPD 不变。12-13 是 1,000 RPD 的最后一天；之后请求数和 token 一样是硬预算。
+- **风险**：harness 硬停 40 轮本身装得进 100/天，但三层重试（代理 3 次 + OpenAI client + harness 退避）在限流时能把请求数放大数倍（#12 有 223 次 429 等待），一次被限流的运行就可能烧掉整天请求额。
+- **守卫（本地已改，待传）**：groq_proxy.py 新增请求预算——每次上游尝试（含 429 重试和探活）计数，上限 `GROQ_REQUEST_BUDGET` 默认 **85**（dev-run.yml 显式导出 85，0 = 不限）；耗尽后代理本地回非重试的 **400**（`request_budget_exhausted`），harness 立即停、workflow 仍导出 checkpoint 交付物，不再等死额度。/health 和代理日志带 requests_used/budget。
+- **验证**：test_groq_proxy.py **14 过**（新增 2：预算=2 时 always-429 只打 2 次上游、回 400 且后续请求本地拒绝；预算=0 不限；2 skip 同前沙箱原因）。没调真 Groq、没触发 workflow。
+- 待传文件（与 #13 诊断修复一起传）：groq_proxy.py、.github/workflows/dev-run.yml、tests/test_groq_proxy.py、PROGRESS.md。#13 结果包仍待下载诊断（2026-12-12 14:44 已请大哥开电脑）。
+
+## Step 15 — dev-run #13 结果与单重试主人修复（2026-12-14）
+
+- **dev-run #13（run 48926775523，2h57m）被我们自己的 175 分钟 step 超时杀掉，无分数、无 artifacts 导出、agent 日志也没导出**（attempt 目录在，agent 子目录没写出来）。代理日志：35 次成功（约 34 轮）、**124 次 429 等待、等待总计 10,246 秒（2.85 小时）**，尾部 76 次等待顶格 120 秒反复，最后一轮成功后一直卡在限流等待里直到被杀。checkpoint 第 14 轮有没有写出交付物无从知道，导出没跑，全丢。
+- **诊断**：收尾纪律的硬停（40 轮/2.5 小时/185k token）没能结束会话——时钟检查只在轮次之间做，而单轮卡在三层叠加的重试等待里（代理 4 次尝试×最长 120 秒 + OpenAI client 5 次重试 + harness 退避最长 300 秒×8 次），一轮能堵几十分钟，检查根本轮不到。节奏账：34 轮/175 分钟 ≈ 5 分钟一轮；请求已压到 6036、TPM 8000/分钟，理论约 1 轮/分钟，实际慢 5 倍——重试等待在放大。尾部顶格等待是**日额度墙**：34 轮 × 6036 ≈ 205k requested，200k/天已耗尽，Groq 的 Retry-After 是小时级，代理 cap 到 120 秒照样重试，纯烧请求。由此推断日额度按接近 requested size（prompt + 输出上限）扣费，不是实际 usage。
+- **新约束**：Groq 免费层今天（12-14）起 100 次请求/天、10 次/分钟（token 上限不变，Step 14 已确认）。重试风暴不只是慢，是直接烧光全天请求数。Step 14 的 85 次守卫核实：未提交的工作区改动（groq_proxy.py + dev-run.yml 导出 85 + tests + 本文件），测试当时全过；这次整合进同一提交。
+- **修复（本地提交，待传）**，核心：**harness 是唯一重试主人**，一次 attempt = 一次上游请求 = 一次日额度：
+  - **代理层零重试**：429 原样透传并转发 Retry-After 头（之前被丢弃），连接错误回 502 不重试。85 守卫保留作保底，耗尽回 400 `request_budget_exhausted`。
+  - **OpenAI client `max_retries=0`**（之前 5）。
+  - **deadline 感知**：所有等待（pacing、重试退避）和模型调用本身（`asyncio.wait_for` 包住整个流，不只是建连）都受硬 deadline − 240 秒总结预留约束；进预留区后 deadline gate 直接关工具收总结。硬停能在等待中生效，不再被单轮堵死。
+  - **重试瘦身**：429 的 Retry-After > 180 秒 = 日额度墙，**优雅收尾**（查盘上交付物状态、带状态总结、正常返回让 kit 评分导出），不等待不重试；短 429/5xx/断连每轮最多重试 3 次（退避地板 5/15/30 秒，取 Retry-After 与地板较大者），等待装不进剩余预算同样优雅收尾。413 缩减、坏 JSON 恢复、上下文裁剪耗尽也全部改优雅收尾，不再 raise 成 harness error（未知 400 仍 raise）。
+  - **attempts 预算时钟**：收尾 62 次、硬停 78 次（env 可覆盖）。全程账：探活 ≤3（workflow 探活重试上限从 5 分钟无限次改成最多 3 次、长 Retry-After 直接 fail）+ harness ≤78 + 总结 1 = **≤82**，在代理 85 保底和 100/天之内。
+  - **主动 pacing**：按请求体积对 8000/分钟窗口间隔发请求（5480 → 约 43 秒/轮），多数轮次不再吃 429；等待同样 deadline-capped。`PLE_PACE_TPM=0` 可关（stub 自动关）。
+  - **请求再压一档**：prompt 4500 → **4200**、输出 1536 → **1280**，合计 6036 → **5480**。没压到 4000+1024=5024：固定成本约 3160（system 实测约 600 + instruction 约 2300 + tools 约 280），4200 预算剩约 1000 给历史，4000 只剩约 850 且 1024 上限更容易把代码轮截断成额外轮次（每轮多花一次请求）。SYSTEM 瘦身 2444 → 2086 字符（去重复纪律，省约 100 token/轮）；工具结果入口截断 3000 → 2400 字符。token 预算改按 **requested size** 计数（max(requested, 实际)）：收尾 150k ≈ 第 27 轮、硬停 185k ≈ 第 34 轮，都在日额度墙之前。submission.yaml env 同步（只动 env + 注释，model_api 没动），smoke 断言同步。
+  - **导出保底配合核对**：harness 硬停 2.5 小时（从 solve 开始）+ setup/verifier，距 175 分钟 step 超时约 25 分钟余量；validate/upload 的 `if: always()` + job 215 分钟不变。这次 harness 能自己结束，导出不再依赖 step 超时兜底。
+- **验证**：test_harness_guards.py **44/44**（新增 9：额度墙优雅收尾零重试、重试等待超 deadline 不等、瞬态重试上限 3 次退避 5/15/30、代理守卫拒绝优雅收尾、attempts 时钟收尾→硬停、pacing 间隔公式、pacing 实际间隔调用、deadline gate 强制只总结、挂死调用被 deadline 截断优雅收尾；413/坏 JSON 耗尽断言改优雅收尾）；test_groq_proxy.py **11 过**（429 透传零重试 + Retry-After 转发、预算计数改单次尝试语义；2 skip 同前沙箱原因）；smoke **6/6**（env 断言 1280/4200、合计 ≤5600）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
+- 待传文件：harness.py、groq_proxy.py、submission.yaml、.github/workflows/dev-run.yml、tests/test_harness_guards.py、tests/test_groq_proxy.py、tests/smoke_test.py、README.md、PROGRESS.md。传完触发 dev-run #14（今天只有 100 次请求，省着用）。

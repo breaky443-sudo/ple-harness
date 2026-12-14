@@ -36,16 +36,30 @@ Two model backends
 Guardrails (from DESIGN.md stage B)
 -----------------------------------
 * Compute with code, never by hand; verify each deliverable by reopening it.
-* Tool results are clipped in the middle (3k chars) so one big file cannot
-  blow up the context; binary files are refused by read_file outright
-  (run #10: the model read an .xlsx template and ~3300 tokens of binary
-  garbage landed in the prompt). When the prompt estimate exceeds
-  ``PROMPT_TOKEN_BUDGET``, old tool results are cut progressively --
-  1k chars, then 400, then a stub, then whole old turns are dropped --
-  until it fits or nothing is left to cut.
-* Transient model failures (429 / 5xx / dropped connection) are retried with
-  backoff 5s -> 2m, stopping before the wrap-up deadline. A 400 that is not
-  about context is fatal.
+* Tool results are clipped in the middle (2.4k chars) so one big file
+  cannot blow up the context; binary files are refused by read_file
+  outright (run #10: the model read an .xlsx template and ~3300 tokens
+  of binary garbage landed in the prompt). When the prompt estimate
+  exceeds ``PROMPT_TOKEN_BUDGET``, old tool results are cut
+  progressively -- 1k chars, then 400, then a stub, then whole old
+  turns are dropped -- until it fits or nothing is left to cut.
+* This loop is the SINGLE retry owner (run #13: proxy + OpenAI client
+  + harness each retried 429s; the proxy alone waited 10,246 s, the
+  tail a dead daily quota whose hours-long Retry-After was capped at
+  120 s and retried anyway, and the step timeout killed the run with
+  nothing exported -- the hard-stop clock checks only ran between
+  turns, and one turn blocked in retry waits for tens of minutes).
+  The proxy and the client now retry nothing. Here, every wait and
+  every model call is bounded by the session hard deadline minus a
+  summary reserve, so the hard stop fires even mid-wait. A 429 whose
+  Retry-After exceeds MAX_QUOTA_WAIT_SEC is a dead daily quota, not
+  a window: the loop stops gracefully with whatever is on disk
+  instead of burning the day's 100 requests waiting. Short 429s and
+  transient 5xx/connection failures retry at most 3 times per turn.
+  Requests are also paced proactively -- spaced by request size
+  against the 8,000/min window -- so most turns never eat a 429.
+  A 400 that is not about context is fatal, except the proxy's
+  request-budget refusal, which is the same graceful stop.
 * A tool call whose arguments are not valid JSON is NOT retried verbatim:
   run #11 resent the identical request 5 times, got the identical bad
   output 5 times, burned ~25k tokens and gave up with nothing graded.
@@ -62,49 +76,49 @@ Guardrails (from DESIGN.md stage B)
   non-streaming 7B reply at ~4 tok/s can take longer than that to produce
   its first byte. Streaming also makes the client's 1800 s timeout apply
   per chunk instead of per request.
-* ``MAX_OUTPUT_TOKENS`` caps one reply (default 1536): at ~4 tok/s a
+* ``MAX_OUTPUT_TOKENS`` caps one reply (default 1280): at ~4 tok/s a
   32000-token reply needs 2+ hours and is killed by the 1800 s wall on
   every attempt, then retried from scratch. A reply cut off by the cap is
   continued with a nudge, so capping costs turns, not work. On Groq the
   cap has a second, harder job (see below): it is half of the
   single-request size ceiling.
-* The prompt is kept under ``PROMPT_TOKEN_BUDGET`` (default 4500 tokens)
+* The prompt is kept under ``PROMPT_TOKEN_BUDGET`` (default 4200 tokens)
   by trimming old tool results. The pair is sized for Groq's free tier:
   Groq counts a request as prompt tokens + ``max_completion_tokens``
   against the 8,000 tokens/min limit, so ONE request over 8,000 is
   rejected with 413 no matter how long you wait (run #10 died exactly
   here: prompt ~8700 + cap 4096 = 12806 requested, limit 8000, harness
-  gave up with nothing on disk). 4500 + 1536 = 6036 stays well under
-  the ceiling: run #12 showed the ceiling is not the only cost -- a
-  near-ceiling request also monopolises the whole per-minute window,
-  so every turn waited on 429s (223 waits in one run). A 413 is not
-  fatal any more: the loop trims harder, shrinks the output cap and
+  gave up with nothing on disk). The pair has been cut twice since --
+  5500+2048 monopolised the minute window (run #12: 223 waits), then
+  4500+1536=6036 still hit the 200k/day cap at ~34 turns (run #13:
+  34 x ~6036 ~= 205k requested), which says the daily cap is charged
+  close to the requested size, not the smaller actual usage. Now
+  4200+1280=5480: ~32% under the ceiling, paced at ~43 s/turn against
+  the minute window, and the token budget below counts requested
+  size so wrap-up fires before the daily wall, not at it. A 413 is
+  not fatal: the loop trims harder, shrinks the output cap and
   retries.
-* Turn / time / token budgets with an early checkpoint (run #12: the
-  model worked ~47 turns over 6 hours, throttled the whole way, and
-  was killed by the job limit with NO deliverable on disk -- all of
-  it lost). At turn 14 the loop demands a first complete, zipped
-  deliverable (checkpoint); at turn 30 (or 2 h elapsed, or 150k
-  charged tokens) it orders wrap-up -- stop exploring, write, zip,
-  verify; at turn 40 (or 2.5 h, or 185k tokens) tools are switched
-  off and only the summary is taken. A mediocre deliverable on disk
-  grades; a brilliant exploration that never wrote one scores 0.
+* Turn / time / token / attempt budgets with an early checkpoint
+  (run #12: the model worked ~47 turns over 6 hours, throttled the
+  whole way, and was killed by the job limit with NO deliverable on
+  disk -- all of it lost; run #13: the budgets existed but a turn
+  blocked in retry waits never reached the checks). At turn 14 the
+  loop demands a first complete, zipped deliverable (checkpoint); at
+  turn 30 (or 2 h elapsed, or 150k requested tokens, or 62 attempts)
+  it orders wrap-up -- stop exploring, write, zip, verify; at turn
+  40 (or 2.5 h, or 185k tokens, or 78 attempts) tools are switched
+  off and only the summary is taken. Every wait and call is bounded
+  by the hard deadline, so these clocks fire even mid-retry. A
+  mediocre deliverable on disk grades; a brilliant exploration that
+  never wrote one scores 0.
 * The model is now Groq's hosted ``openai/gpt-oss-120b`` (dev-run #9),
   reached through the groq_proxy.py shim on localhost:8080, which
-  rewrites the model name the kit sends. Groq runs at ~500 tok/s, so the
-  6-hour job limit stops being the binding constraint; the binding
-  constraint is the free tier: 8,000 tokens/min and 200,000 tokens/day
-  per model (30 RPM / 1,000 RPD until 2026-12-14, reportedly 10 RPM /
-  100 RPD after). Requests under the 8,000 single-request ceiling still
-  share the per-minute window, so 429s are expected when turns come
-  faster than the window drains (run #10 ate two, 26 s and 42 s, and
-  both recovered): the OpenAI client retries them, this loop retries
-  them again honouring Retry-After, and the proxy shim retries them a
-  third time. Prompt caching was expected to absorb the repeated
-  prefix, but run #10 reported cached=0 on every turn, so nothing here
-  relies on it. Every model call reports token usage through
-  ``session.usage`` and the running total is logged, with a warning at
-  150k tokens (75% of the daily cap).
+  rewrites the model name the kit sends. Groq runs at ~500 tok/s, so
+  generation time is not the constraint; the free tier is: 8,000
+  tokens/min, 200,000 tokens/day and, from 2026-12-14, 100
+  requests/day per model. Every model call reports token usage
+  through ``session.usage`` and the running total is logged, with a
+  warning at 150k tokens (75% of the daily cap).
 * A text-only reply is only accepted as the final answer once the model
   has actually called a tool. A model that answers in prose with code
   pasted in its reply (never executed, never graded) gets a nudge
@@ -133,14 +147,42 @@ import ple_bridge
 
 MODEL = os.environ.get("MODEL_NAME", "")
 WRAP_UP_SEC = 240
-# One tool result enters the context at most this many chars (~860 tokens
+# One tool result enters the context at most this many chars (~690 tokens
 # at the estimator's chars/3.5). Run #10: a single read_file of task.md
 # added ~2000 tokens and the .xlsx template ~3300 more, and the next
 # request died on Groq's single-request ceiling. The task spec is already
 # in the instruction, so clipping a re-read loses little; the model can
 # pull specific ranges with bash (sed/head/grep) when it needs detail.
-RESULT_CHARS = 3_000
-RETRY_WAITS = (5, 15, 30, 60, 120)
+# Cut 3000 -> 2400 with the prompt budget (run #13 sizing): fixed costs
+# are ~3.1k estimated tokens, so at a 4200 budget one clipped result is
+# most of the history room there is.
+RESULT_CHARS = 2_400
+# Transient-failure backoff floors, one per retry, at most 3 retries
+# per turn. This loop is the single retry owner (proxy and OpenAI
+# client retry nothing), and since 2026-12-14 every retry spends one
+# of the day's 100 requests -- a turn that needs a 4th retry is
+# facing a quota wall, not a hiccup, and the graceful stop below
+# beats burning requests on it (run #13 burned 124 waits).
+RETRY_WAITS = (5, 15, 30)
+MAX_TRANSIENT_RETRIES = len(RETRY_WAITS)
+# A 429 whose Retry-After exceeds this is a dead daily quota (token
+# or request cap; Groq asks for hours), not the per-minute window
+# (which drains in under ~90 s at our request size). Waiting it out
+# is how run #13 spent 2.85 h in proxy waits and got killed with
+# nothing exported: stop gracefully instead, deliverable on disk.
+MAX_QUOTA_WAIT_SEC = 180.0
+# Reserve at the end of the hard deadline for the final summary call
+# (pacing wait + generation). Every retry wait and model call is
+# bounded by hard_deadline - reserve, so the hard stop can always
+# still take its summary and the kit can score/export afterwards.
+SUMMARY_RESERVE_SEC = 240.0
+# Proactive pacing against the per-minute window: space model calls
+# by requested size / PACE_TPM so turns arrive as the window drains
+# instead of eating a 429 each (runs #12/#13). 0 disables (tests,
+# stub runs, and the final evaluation's unthrottled sponsored model
+# can set PLE_PACE_TPM=0). Read at solve() time, not import time.
+PACE_TPM_ENV = "PLE_PACE_TPM"
+DEFAULT_PACE_TPM = 8_000.0
 MAX_NUDGES = 3
 # A model that says "done" with a missing/empty/invalid deliverable gets
 # this many extra nudges to rebuild it (run #7: 0-byte submission.zip).
@@ -149,7 +191,7 @@ MAX_DELIVERABLE_NUDGES = 2
 # deliverable to `/filesystem/.../output/submission.zip`".
 DELIVERABLE_RE = re.compile(r"(/[^\s\"'`]+?\.zip)")
 CUT_KEEP = 1_000
-# Groq free-tier request sizing (runs #10 and #12). Groq counts a
+# Groq free-tier request sizing (runs #10, #12, #13). Groq counts a
 # request as prompt tokens + max_completion_tokens against the 8,000
 # tokens/min limit, so a single request over 8,000 is rejected with 413
 # and waiting never helps -- unlike a 429, which is the per-minute
@@ -157,21 +199,29 @@ CUT_KEEP = 1_000
 # requested, limit 8000, dead. The first fix (5500 + 2048 = 7548)
 # stayed under the ceiling but still monopolised the window: run #12
 # ate 223 rate-limit waits and ~47 turns took the full 6 h job limit.
-# So the pair is cut again to 4500 + 1536 = 6036: ~25% under the
-# ceiling, leaving window headroom so turns pace faster, and each turn
-# charges less against the 200k/day cap (~4.3k vs ~5.2k), which is
-# what lets the 40-turn hard budget below fit inside one day's quota.
-# The cost is history room: fixed costs (system ~520 + instruction
-# ~2300 + tools ~280 estimated tokens) leave only ~1400 tokens of
-# tool history before trimming starts, so old results are stubbed
-# sooner and the model must re-pull specifics with bash instead of
-# relying on context. That trade is deliberate -- run #12 proved
-# context the model cannot act on in time is worth nothing. Output
-# 1536 still covers reasoning (reasoning tokens count as output;
-# exploration turns averaged ~310 in run #10) plus a short-argument
-# code turn; a reply cut by the cap is continued with a nudge.
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "1536"))
-PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "4500"))
+# The second fix (4500 + 1536 = 6036) paced better but run #13 hit
+# the 200k/day cap at ~34 turns -- 34 x 6036 ~= 205k requested --
+# which says the daily cap is charged close to the requested size
+# (prompt + cap), not the smaller actual usage. So the pair is cut
+# again to 4200 + 1280 = 5480, and the token budget below counts
+# requested size: wrap-up at 150k lands around turn 27, hard stop at
+# 185k around turn 34, both before the daily wall instead of at it.
+# Pacing at 5480/8000 of a minute is ~41 s/turn, so a full run is
+# ~25 min of pacing plus tool time -- the 2.5 h hard clock is a
+# backstop now, not the plan. The cost is history room: fixed costs
+# (system ~600 + instruction ~2300 + tools ~280 estimated tokens)
+# leave only ~1000 tokens of tool history before trimming starts, so
+# old results are stubbed sooner and the model must re-pull specifics
+# with bash instead of relying on context. That trade is deliberate --
+# runs #12/#13 proved context the model cannot act on in time is
+# worth nothing. Output 1280 still covers reasoning (reasoning tokens
+# count as output; exploration turns averaged ~310 in run #10) plus a
+# short-argument code turn; a reply cut by the cap is continued with
+# a nudge. Going smaller (4000 + 1024 = 5024) was rejected: history
+# room drops to ~850 and a 1024 cap cuts more code turns into extra
+# turns, each costing a whole extra request against the 100/day cap.
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "1280"))
+PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "4200"))
 # A 413 means the estimate was wrong or fixed costs alone are too big:
 # trim harder, shrink the output cap and retry this many times before
 # giving up. Bounded so a hopeless request cannot loop forever.
@@ -198,22 +248,31 @@ BAD_TOOL_JSON = re.compile(
 # tier caps at 200,000 tokens/day per model, and a run that crosses it
 # mid-task gets 429s until the cap resets at midnight UTC.
 GROQ_DAILY_TOKEN_WARN = 150_000
-# Turn / time / token budgets (run #12). The model worked ~47 turns
-# across the full 6 h job limit, throttled by 429s the whole way, and
-# was killed with no deliverable on disk and nothing exported -- every
-# turn lost. Exploration without a checkpoint is worth 0, so the loop
-# now forces one: at CHECKPOINT_TURN a first complete deliverable must
-# be written and zipped; at WRAPUP_* exploration stops and only
-# writing/zipping/verifying remains; at HARD_* tools are switched off
-# and the summary is taken with whatever is on disk. Three triggers
-# because three different clocks can run out first: turns (the model
-# wandering), wall time (rate-limit pacing -- a dev run must end well
-# inside the workflow's step timeout so artifacts still export), and
-# charged tokens (the 200k/day Groq cap; cached input does not count).
-# 40 hard turns at ~4.3k charged tokens/turn is ~172k, inside one
-# day's quota; the token triggers catch the runs where turns cost
-# more than that. Env-overridable for the final evaluation, where the
-# sponsored model is not rate-limited like Groq's free tier.
+# Turn / time / token / attempt budgets (runs #12 and #13). #12: the
+# model worked ~47 turns across the full 6 h job limit, throttled by
+# 429s the whole way, and was killed with no deliverable on disk and
+# nothing exported -- every turn lost. #13: these budgets existed but
+# the checks only ran between turns, and one turn blocked in layered
+# retry waits (proxy 4 attempts x up to 120 s, client 5 retries,
+# harness backoff to 300 s x 8) for tens of minutes at a time, so the
+# hard stop never fired and the 175 min step timeout killed the run.
+# Exploration without a checkpoint is worth 0, and a budget that
+# cannot interrupt a wait is not a budget, so: at CHECKPOINT_TURN a
+# first complete deliverable must be written and zipped; at WRAPUP_*
+# exploration stops and only writing/zipping/verifying remains; at
+# HARD_* tools are switched off and the summary is taken with
+# whatever is on disk. Four clocks because four things can run out
+# first: turns (the model wandering), wall time (rate-limit pacing --
+# a dev run must end well inside the workflow's 175 min step timeout
+# so the kit can still score and export; 2.5 h hard + setup/verifier
+# leaves ~25 min of step margin), requested tokens (the 200k/day
+# Groq cap, charged close to prompt+cap -- see sizing above), and
+# attempts (the 100 requests/day cap from 2026-12-14: every attempt,
+# retries included, is one request). Attempt accounting for a full
+# run: workflow probe <= 3 + harness <= HARD_ATTEMPTS + 1 summary
+# call = <= 82, inside the proxy's 85 backstop and the 100/day cap.
+# Env-overridable for the final evaluation, where the sponsored
+# model is not rate-limited like Groq's free tier.
 CHECKPOINT_TURN = int(os.environ.get("PLE_CHECKPOINT_TURN", "14"))
 WRAPUP_TURN = int(os.environ.get("PLE_WRAPUP_TURN", "30"))
 HARD_TURN = int(os.environ.get("PLE_HARD_TURN", "40"))
@@ -221,10 +280,8 @@ WRAPUP_ELAPSED_SEC = float(os.environ.get("PLE_WRAPUP_ELAPSED_SEC", "7200"))
 HARD_ELAPSED_SEC = float(os.environ.get("PLE_HARD_ELAPSED_SEC", "9000"))
 WRAPUP_TOKENS = int(os.environ.get("PLE_WRAPUP_TOKENS", "150000"))
 HARD_TOKENS = int(os.environ.get("PLE_HARD_TOKENS", "185000"))
-# Extra 429 retries driven by the server's Retry-After header, beyond the
-# fixed RETRY_WAITS above. Bounded: without a cap a 429 loop could spin
-# until the evaluator kills the task.
-MAX_RETRY_AFTER_RETRIES = 8
+WRAPUP_ATTEMPTS = int(os.environ.get("PLE_WRAPUP_ATTEMPTS", "62"))
+HARD_ATTEMPTS = int(os.environ.get("PLE_HARD_ATTEMPTS", "78"))
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)",
@@ -258,6 +315,40 @@ def _retry_after_seconds(exc: BaseException) -> float | None:
     except ValueError:
         return None
     return seconds if seconds >= 0 else None
+
+
+async def _sleep(seconds: float) -> None:
+    """Indirection so tests can record waits instead of serving them."""
+    await asyncio.sleep(seconds)
+
+
+def _is_budget_exhausted_error(exc: BaseException) -> bool:
+    """True if the proxy refused locally: request budget spent.
+
+    groq_proxy.py answers 400 with type request_budget_exhausted once
+    its 85-attempt backstop is hit. That is not a model error to
+    retry or crash on -- it is the graceful-stop signal: end with
+    whatever deliverable is on disk so the workflow still exports it.
+    """
+    return "request_budget_exhausted" in str(exc) or (
+        "request budget exhausted" in str(exc)
+    )
+
+
+def _pace_interval_sec(request_tokens: int, pace_tpm: float) -> float:
+    """Minimum spacing between model calls for the per-minute window.
+
+    Groq charges a request at close to prompt + max_completion_tokens
+    against 8,000/min, so a 5,480-token request needs ~41 s of window
+    before the next one fits. Spacing calls by size (plus 2 s margin)
+    means most turns never eat a 429 -- cheaper than retrying, since
+    every retry also spends one of the day's 100 requests. Clamped:
+    tiny early prompts still get a floor, and no single spacing may
+    eat more than 75 s of the session.
+    """
+    if pace_tpm <= 0:
+        return 0.0
+    return min(75.0, max(10.0, 60.0 * request_tokens / pace_tpm + 2.0))
 
 
 def _is_bad_tool_json_error(exc: BaseException) -> bool:
@@ -339,24 +430,30 @@ def _bad_tool_json_observation(attempt: int, wrap_up: bool) -> str:
     )
 
 
-def _budget_stage(turns: int, elapsed_sec: float, charged_tokens: int) -> str | None:
+def _budget_stage(
+    turns: int, elapsed_sec: float, charged_tokens: int, attempts: int = 0
+) -> str | None:
     """Which budget stage the run has reached: checkpoint/wrapup/hard.
 
-    Pure function of the three clocks so it can be tested without a
+    Pure function of the four clocks so it can be tested without a
     model. Hard outranks wrapup outranks checkpoint: a run that jumps
     straight past wrapup (one very long rate-limited turn) must not be
-    told to merely checkpoint.
+    told to merely checkpoint. Attempts count every model call,
+    retries included -- since 2026-12-14 each is one of the day's
+    100 requests.
     """
     if (
         turns >= HARD_TURN
         or elapsed_sec >= HARD_ELAPSED_SEC
         or charged_tokens >= HARD_TOKENS
+        or attempts >= HARD_ATTEMPTS
     ):
         return "hard"
     if (
         turns >= WRAPUP_TURN
         or elapsed_sec >= WRAPUP_ELAPSED_SEC
         or charged_tokens >= WRAPUP_TOKENS
+        or attempts >= WRAPUP_ATTEMPTS
     ):
         return "wrapup"
     if turns >= CHECKPOINT_TURN:
@@ -403,6 +500,12 @@ def _wrapup_message(path: str, status: str, turns: int) -> str:
     )
 
 
+# Kept short on purpose: this text rides in every request, and Groq
+# charges close to the requested size against the daily cap (run
+# #13), so every 350 chars here cost ~100 tokens x ~34 turns. The
+# discipline that matters, once each: plan + batch inspections, do
+# not re-read task.md, short tool arguments, checkpoint early, only
+# files on disk are graded.
 SYSTEM = (
     "You are an expert engineer working on a task in a Linux container with "
     "no internet access. Your tools act inside that container and bash starts "
@@ -413,35 +516,31 @@ SYSTEM = (
     "each needs, then batch independent inspections into ONE bash command "
     "that prints compact summaries instead of one call per file. Never "
     "read the same file twice; if context was trimmed, re-pull only the "
-    "specific lines you need. Turns are scarce and rate-limited: write a "
-    "first complete version of each deliverable early (by turn 14 at the "
-    "latest), zip and verify it, then improve in place and re-zip after "
-    "every change. "
+    "specific lines you need. "
     "read_file only returns text: for spreadsheets, drawings, PDFs and other "
     "binary files use bash with Python instead (openpyxl for .xlsx, ezdxf "
-    "for .dxf) and print a compact summary -- never dump a whole file into "
-    "the conversation, tool output is clipped and context is scarce. "
+    "for .dxf) and print a compact summary -- tool output is clipped and "
+    "context is scarce. "
     "Keep every tool call's arguments short (aim under ~1000 characters): "
-    "one compact command or one small chunk of content per call, never a "
-    "whole large script or file in a single argument -- long arguments "
-    "with nested quotes and heredocs risk being rejected as invalid JSON "
-    "before they run, and a reply is capped, so an over-long call is cut "
-    "off mid-argument. Build large files in pieces (short write_file "
-    "calls to part files, then cat them together; or a short script that "
-    "generates the content) and inspect binary files with small Python "
-    "one-liners that print summaries. "
-    "Do all arithmetic by running code, never in your head. Write each "
-    "deliverable exactly where and in the format the task asks for, then open "
-    "it again and check it against the task. "
-    "Your reply text is never executed and never graded — only files on disk "
-    "are graded. Never paste code into your reply: run it with the bash tool "
-    "instead. Your first reply must call a tool. A reply with no tool call "
-    "ends the run, so only reply without a tool call when every deliverable "
-    "exists on disk and you have just verified it with bash (ls the output "
-    "folder). Work in small steps: create a first complete version of each "
-    "deliverable early, then improve it in place. When you are done, reply "
-    "without calling a tool: a short summary of each deliverable, where it "
-    "is, and the key results."
+    "one compact command or one small chunk of content per call -- long "
+    "arguments with nested quotes and heredocs risk being rejected as "
+    "invalid JSON before they run, and an over-long call is cut off "
+    "mid-argument by the reply cap. Build large files in pieces (short "
+    "write_file calls to part files, then cat them together; or a short "
+    "script that generates the content). "
+    "Do all arithmetic by running code, never in your head. Turns are "
+    "scarce and rate-limited: write a first complete version of each "
+    "deliverable early (by turn 14 at the latest) exactly where and in "
+    "the format the task asks for, zip and verify it, then improve in "
+    "place and re-zip after every change, so a complete gradable "
+    "deliverable is always on disk. "
+    "Your reply text is never executed and never graded -- only files on "
+    "disk are graded. Never paste code into your reply: run it with the "
+    "bash tool instead. Your first reply must call a tool. A reply with "
+    "no tool call ends the run, so only reply without a tool call when "
+    "every deliverable exists on disk and you have just verified it with "
+    "bash (ls the output folder): a short summary of each deliverable, "
+    "where it is, and the key results."
 )
 
 
@@ -469,7 +568,7 @@ TOOLS = [
     ),
     _tool(
         "read_file",
-        "Read a text file (clipped to 3000 chars). Binary files such as "
+        "Read a text file (clipped to 2400 chars). Binary files such as "
         ".xlsx/.dxf/.pdf are refused: inspect those with bash + Python.",
         path="string",
     ),
@@ -595,7 +694,13 @@ class OpenAIModel:
     def __init__(self) -> None:
         from openai import AsyncOpenAI  # lazy: not needed for stub runs
 
-        self._client = AsyncOpenAI(max_retries=5, timeout=1800)
+        # max_retries=0: solve() is the single retry owner (run #13:
+        # client retries stacked on proxy retries stacked on harness
+        # backoff, and one turn blocked for tens of minutes while the
+        # budget clocks never got checked). Every retry decision --
+        # and every request it spends against the 100/day cap -- must
+        # be made in one place, with the session deadline in view.
+        self._client = AsyncOpenAI(max_retries=0, timeout=1800)
         self._model = MODEL
         self._effort = os.environ.get("REASONING_EFFORT") or (
             "max"
@@ -1070,7 +1175,15 @@ def _deliverable_nudge(path: str, status: str) -> str:
 
 
 async def solve(session: ple_bridge.Session) -> str:
-    """Run the tool-calling loop until the model answers without a tool call."""
+    """Run the tool-calling loop until the model answers without a tool call.
+
+    This loop is the single retry owner: the proxy and the OpenAI
+    client retry nothing, so one attempt here is one upstream request
+    against Groq's 100/day cap, and every wait and call is bounded by
+    the hard deadline (minus a summary reserve) so the budget clocks
+    fire even mid-retry -- run #13's layered retries blocked single
+    turns for tens of minutes and the hard stop never got checked.
+    """
     model = choose_model()
     deliverable_path = _deliverable_path(session)
     messages: list[dict[str, Any]] = [
@@ -1080,8 +1193,7 @@ async def solve(session: ple_bridge.Session) -> str:
     nudges, head = 0, ""
     guard_nudges = 0
     tool_calls_made = 0
-    waits = iter(RETRY_WAITS)
-    retry_after_retries = 0
+    transient_retries = 0
     shrink_retries = 0
     bad_json_retries = 0
     temperature = MODEL_TEMPERATURE
@@ -1089,12 +1201,54 @@ async def solve(session: ple_bridge.Session) -> str:
     output_cap = MAX_OUTPUT_TOKENS
     total_in = total_out = total_cache = 0
     warned_cap = False
-    # Budget clocks (run #12): turns completed, wall time since start,
-    # charged tokens (cached input is free on Groq). Stages fire once.
+    # Budget clocks (runs #12/#13): turns completed, wall time,
+    # requested tokens (prompt estimate + output cap -- Groq charges
+    # the daily cap close to the requested size, run #13), and
+    # attempts (every model call, retries included: one request each
+    # against the 100/day cap). Stages fire once.
     turns = 0
+    attempts = 0
+    charged_tokens = 0
     started = time.monotonic()
+    hard_deadline = started + HARD_ELAPSED_SEC
     stage_fired: set[str] = set()
     hard_stop = False
+    last_call_start: float | None = None
+    try:
+        pace_tpm = float(os.environ.get(PACE_TPM_ENV, DEFAULT_PACE_TPM))
+    except ValueError:
+        pace_tpm = DEFAULT_PACE_TPM
+    if os.environ.get("PLE_STUB") == "1":
+        pace_tpm = 0.0  # stub: no network, no per-minute window
+
+    def remaining() -> float:
+        """Seconds until the hard deadline, summary reserve held back."""
+        return hard_deadline - SUMMARY_RESERVE_SEC - time.monotonic()
+
+    async def graceful_finish(reason: str) -> str:
+        """End now with whatever is on disk, summary included.
+
+        Quota walls, budget exhaustion and deadline overruns land
+        here instead of raising: a raised harness error risks the
+        kit exporting nothing (runs #12/#13 scored 0 with work
+        undone or unexported), while a normal return lets the kit
+        score and export the checkpoint deliverable.
+        """
+        status = await _check_deliverable(session, deliverable_path)
+        await session.log(
+            f"graceful stop: {reason}; turns={turns} attempts={attempts} "
+            f"charged_tokens={charged_tokens} deliverable={status}"
+        )
+        summary = (
+            f"Run stopped early: {reason}. Deliverable at "
+            f"{deliverable_path} is {status} after {turns} turns."
+        )
+        prior = session.final_message
+        if prior and prior != "Nothing delivered yet.":
+            summary += f" {prior}"
+        session.final_message = summary
+        return summary
+
     while True:
         left = session.time_left()
         wrap_up = left is not None and left < WRAP_UP_SEC
@@ -1112,14 +1266,13 @@ async def solve(session: ple_bridge.Session) -> str:
         # prompt; deliverable status is verified on disk (one exec, no
         # model turn) so the message can name the real state.
         elapsed = time.monotonic() - started
-        charged = total_in - total_cache + total_out
-        stage = _budget_stage(turns, elapsed, charged)
+        stage = _budget_stage(turns, elapsed, charged_tokens, attempts)
         if stage is not None and stage not in stage_fired and not wrap_up:
             stage_fired.add(stage)
             status = await _check_deliverable(session, deliverable_path)
             await session.log(
-                f"budget stage {stage}: turns={turns} "
-                f"elapsed={elapsed:.0f}s charged_tokens={charged} "
+                f"budget stage {stage}: turns={turns} attempts={attempts} "
+                f"elapsed={elapsed:.0f}s charged_tokens={charged_tokens} "
                 f"deliverable={status}"
             )
             if stage == "checkpoint":
@@ -1146,13 +1299,33 @@ async def solve(session: ple_bridge.Session) -> str:
                     {
                         "role": "user",
                         "content": (
-                            "Budget exhausted (turn/time/token limit). "
-                            "Do not call any tool. Reply now with your "
-                            "short summary: each deliverable, where it "
-                            "is, and the key results."
+                            "Budget exhausted (turn/time/token/attempt "
+                            "limit). Do not call any tool. Reply now "
+                            "with your short summary: each deliverable, "
+                            "where it is, and the key results."
                         ),
                     }
                 )
+        # Deadline gate: inside the summary reserve, no new tool turn
+        # may start -- convert to the hard-stop summary call. This is
+        # what run #13 lacked: its clock checks sat between turns
+        # while retry waits blocked the turn itself.
+        if not hard_stop and not wrap_up and remaining() <= 0:
+            hard_stop = True
+            await session.log(
+                "deadline gate: inside summary reserve "
+                f"({SUMMARY_RESERVE_SEC:.0f}s); tools off, summary only"
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Time budget exhausted. Do not call any tool. "
+                        "Reply now with your short summary: each "
+                        "deliverable, where it is, and the key results."
+                    ),
+                }
+            )
         final_wrap = wrap_up or hard_stop
         # Keep the prompt under budget: Groq rejects a single request
         # whose prompt + max_completion_tokens exceeds 8,000 with 413
@@ -1165,24 +1338,73 @@ async def solve(session: ple_bridge.Session) -> str:
             ):
                 break
         est = _estimate_tokens(messages)
+        requested = est + output_cap
         await session.log(
-            f"request: turn {turns + 1}, prompt est ~{est} tokens + max output "
-            f"{output_cap} = ~{est + output_cap} (Groq ceiling 8000), "
-            f"temperature {temperature}"
+            f"request: turn {turns + 1}, attempt {attempts + 1}, prompt est "
+            f"~{est} tokens + max output {output_cap} = ~{requested} "
+            f"(Groq ceiling 8000), temperature {temperature}"
         )
+        # Proactive pacing: space calls by requested size against the
+        # per-minute window so the turn arrives as the window drains
+        # instead of eating a 429 (and a retry request) every turn.
+        # The sleep is deadline-capped like every other wait.
+        if last_call_start is not None and pace_tpm > 0:
+            interval = _pace_interval_sec(requested, pace_tpm)
+            pace_wait = last_call_start + interval - time.monotonic()
+            cap = (
+                remaining()
+                if not final_wrap
+                else hard_deadline - time.monotonic() - 60.0
+            )
+            pace_wait = min(pace_wait, max(0.0, cap))
+            if pace_wait > 0.5:
+                await session.log(
+                    f"pacing: waiting {pace_wait:.0f}s for the "
+                    "per-minute window"
+                )
+                await _sleep(pace_wait)
+        # Bound the call itself by the deadline: wait_for covers the
+        # whole stream, not just its creation, so a hung generation
+        # cannot block the session clock (run #13).
+        if final_wrap:
+            call_timeout = max(30.0, hard_deadline - time.monotonic())
+            if left is not None:
+                call_timeout = min(call_timeout, max(30.0, left))
+        else:
+            call_timeout = max(1.0, remaining())
+            if left is not None:
+                call_timeout = min(
+                    call_timeout, max(1.0, left - WRAP_UP_SEC)
+                )
+        attempts += 1
+        last_call_start = time.monotonic()
         try:
-            reply = await model.complete(
-                messages,
-                TOOLS,
-                tool_choice="none" if final_wrap else "auto",
-                timeout=None if left is None or final_wrap else max(1.0, left - WRAP_UP_SEC),
-                max_tokens=output_cap,
-                temperature=temperature,
+            reply = await asyncio.wait_for(
+                model.complete(
+                    messages,
+                    TOOLS,
+                    tool_choice="none" if final_wrap else "auto",
+                    timeout=call_timeout,
+                    max_tokens=output_cap,
+                    temperature=temperature,
+                ),
+                timeout=call_timeout,
             )
         except asyncio.TimeoutError:
-            continue  # a call still running at wrap-up is stopped; ask again
+            await session.log(
+                f"model call exceeded its {call_timeout:.0f}s deadline bound"
+            )
+            return await graceful_finish(
+                "model call exceeded the session deadline"
+            )
         except Exception as exc:  # model endpoint errors only (openai.APIError)
             status = getattr(exc, "status_code", None)
+            if _is_budget_exhausted_error(exc):
+                # The proxy's 85-attempt backstop fired. Not retryable
+                # and not a crash: stop with the checkpoint on disk.
+                return await graceful_finish(
+                    "request budget exhausted (proxy backstop)"
+                )
             if _is_bad_tool_json_error(exc):
                 # The model's tool-call arguments were not valid JSON
                 # (run #11). NEVER resend verbatim: the identical
@@ -1191,18 +1413,18 @@ async def solve(session: ple_bridge.Session) -> str:
                 # arguments, feed the failure back as an observation,
                 # bump the temperature a step and re-ask -- a changed
                 # prompt at a changed temperature is a new generation.
-                # No sleep here: the proxy's 429 pacing already spaces
-                # requests against the TPM window.
+                # The re-ask is paced at the loop top like any call:
+                # the failed generation already charged the window.
+                charged_tokens += requested
                 await session.log(
                     f"bad tool-call JSON ({str(exc)[:160]}); partial: "
                     f"{_partial_reply_summary(exc)}"
                 )
                 if bad_json_retries >= MAX_BAD_TOOL_JSON_RETRIES:
-                    await session.log(
-                        "bad tool-call JSON: recovery retries exhausted "
-                        f"({MAX_BAD_TOOL_JSON_RETRIES}); giving up"
+                    return await graceful_finish(
+                        "bad tool-call JSON recovery retries exhausted "
+                        f"({MAX_BAD_TOOL_JSON_RETRIES})"
                     )
-                    raise
                 bad_json_retries += 1
                 temperature = round(
                     min(0.4, MODEL_TEMPERATURE + 0.1 * bad_json_retries), 2
@@ -1236,7 +1458,10 @@ async def solve(session: ple_bridge.Session) -> str:
                 # output cap by a quarter. The cap stays shrunk for the
                 # rest of the run -- it is calibration, not a transient.
                 if shrink_retries >= MAX_SHRINK_RETRIES:
-                    raise
+                    return await graceful_finish(
+                        "413 shrink retries exhausted "
+                        f"({MAX_SHRINK_RETRIES}); request cannot fit"
+                    )
                 shrink_retries += 1
                 before = _estimate_tokens(messages)
                 target = int(before * 0.8)
@@ -1256,43 +1481,70 @@ async def solve(session: ple_bridge.Session) -> str:
             if status == 400 and CONTEXT_FULL.search(str(exc)):
                 if await _trim_context(session, messages):
                     continue
-                raise
-            wait = next(waits, None)
-            if status == 429:
-                # Honour the server's Retry-After when it has one: Groq's
-                # TPM 429s say how long the per-minute window needs to
-                # drain (a ~7500-token request needs most of a minute).
-                # The OpenAI client already retried 5 times inside
-                # complete(); this layer retries again, and the fixed
-                # waits are the floor, not the ceiling, when a longer
-                # wait is asked for.
-                retry_after = _retry_after_seconds(exc)
-                if retry_after is not None:
-                    if wait is None:
-                        if retry_after_retries < MAX_RETRY_AFTER_RETRIES:
-                            wait = min(retry_after, 300.0)
-                            retry_after_retries += 1
-                    else:
-                        wait = min(max(wait, retry_after), 300.0)
-            if wait is None or not (
+                return await graceful_finish(
+                    "context full and nothing left to trim"
+                )
+            if not (
                 status is None or status in (408, 409, 429) or status >= 500
             ):
                 raise
-            if left is not None and left > WRAP_UP_SEC:
-                wait = min(wait, left - WRAP_UP_SEC)
-            await session.log(f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s")
-            await asyncio.sleep(wait)
+            # Transient failure (429 / 5xx / dropped connection). This
+            # loop is the only retry owner, so the decision is made
+            # here, once, with the deadline and attempt budget in
+            # view. A long Retry-After is a dead daily quota: run
+            # #13's tail waited it out 120 s at a time for hours.
+            retry_after = (
+                _retry_after_seconds(exc) if status == 429 else None
+            )
+            if retry_after is not None and retry_after > MAX_QUOTA_WAIT_SEC:
+                return await graceful_finish(
+                    f"Groq quota wall: Retry-After {retry_after:.0f}s "
+                    "means the daily cap is spent, not the minute window"
+                )
+            if transient_retries >= MAX_TRANSIENT_RETRIES:
+                return await graceful_finish(
+                    "transient model failures exhausted retries "
+                    f"({MAX_TRANSIENT_RETRIES})"
+                )
+            wait = max(
+                float(RETRY_WAITS[transient_retries]), retry_after or 0.0
+            )
+            wait = min(wait, MAX_QUOTA_WAIT_SEC)
+            wait_budget = (
+                remaining()
+                if not final_wrap
+                else hard_deadline - time.monotonic() - 60.0
+            )
+            if wait > wait_budget:
+                return await graceful_finish(
+                    f"retry wait {wait:.0f}s exceeds the remaining "
+                    "session budget"
+                )
+            transient_retries += 1
+            await session.log(
+                f"model call failed ({str(exc)[:200]}); again in "
+                f"{wait:.0f} s (retry {transient_retries}/"
+                f"{MAX_TRANSIENT_RETRIES})"
+            )
+            await _sleep(wait)
             continue
-        waits = iter(RETRY_WAITS)
+        transient_retries = 0
         turns += 1  # one completed model reply = one budget turn
         shrink_retries = 0
         bad_json_retries = 0
         temperature = MODEL_TEMPERATURE
         recovery_message = None
+        in_tok = reply.usage.get("input", 0)
+        out_tok = reply.usage.get("output", 0)
+        cache_tok = reply.usage.get("cache", 0)
+        # Budget accounting at requested size: run #13 hit the
+        # 200k/day cap at ~34 turns x ~6036 requested, so the cap is
+        # charged close to prompt+cap, not actual usage. Count the
+        # larger of the two so wrap-up fires before the wall.
+        charged_tokens += max(
+            requested, in_tok - cache_tok + out_tok
+        )
         if reply.usage:
-            in_tok = reply.usage.get("input", 0)
-            out_tok = reply.usage.get("output", 0)
-            cache_tok = reply.usage.get("cache", 0)
             total_in += in_tok
             total_out += out_tok
             total_cache += cache_tok
@@ -1304,18 +1556,15 @@ async def solve(session: ple_bridge.Session) -> str:
             )
             await session.log(
                 f"usage: +{in_tok} in / +{out_tok} out (cached {cache_tok}); "
-                f"run total {total_in} in / {total_out} out"
+                f"run total {total_in} in / {total_out} out; "
+                f"charged_tokens={charged_tokens} attempts={attempts}"
             )
-            if (
-                not warned_cap
-                and total_in + total_out >= GROQ_DAILY_TOKEN_WARN
-            ):
+            if not warned_cap and charged_tokens >= GROQ_DAILY_TOKEN_WARN:
                 warned_cap = True
                 await session.log(
-                    "WARNING: run total is approaching the Groq free daily "
-                    "cap (200,000 tokens/day per model); a run that crosses "
-                    "it gets 429s until the cap resets at midnight UTC. "
-                    "Cached prompt tokens do not count toward the cap."
+                    "WARNING: charged tokens approaching the Groq free "
+                    "daily cap (200,000 tokens/day per model); wrap-up "
+                    "and hard-stop budgets fire before the wall."
                 )
         text = head + reply.text
         if text:

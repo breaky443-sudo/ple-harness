@@ -21,8 +21,8 @@ Kaggle: https://www.kaggle.com/competitions/physical-engineerings-last-exam
 - `upstream-ple/` — 上游 google-research/ple 只读参考克隆（2026-12-05）。**不要直接运行、复制或安装它里面的代码**，见 PROGRESS.md 的安全提示。已批：按 Apache-2.0 用 submission-template / minimal 作起点，保留版权头和 LICENSE。
 - `serve.py` — 入口薄层：`ple_bridge.run(harness.solve)`。
 - `ple_bridge.py` — 协议 v1 客户端，自己写的（与上游 taskbridge.py 相似度 0.04）。
-- `harness.py` — agent 循环：单模型 + bash/读/写 3 工具、重试、上下文裁剪、240 秒收尾、usage 上报；`PLE_STUB=1` 时用确定性 stub 模型做本地 smoke。429 按 Retry-After 退避，每轮记 usage 累计（Groq 200k/天额度看板）。
-- `groq_proxy.py` — Groq 代理 shim（dev-run #9 起）：localhost:8080，把 kit 发的 model 名改写成 `openai/gpt-oss-120b` 再转发到 api.groq.com，429 按 Retry-After 重试 3 次，SSE 流式透传；`/v1/models` 本地回答。
+- `harness.py` — agent 循环：单模型 + bash/读/写 3 工具、上下文裁剪、240 秒收尾、usage 上报；`PLE_STUB=1` 时用确定性 stub 模型做本地 smoke。**唯一重试主人**（dev-run #13 后）：代理和 OpenAI client 都不重试，429/瞬态失败在这里按 deadline 决定等还是优雅收尾（长 Retry-After = 日额度墙，直接停、保 checkpoint 导出）；请求按体积对 8k/分钟窗口主动 pacing；轮次/时间/请求 token/attempts 四时钟预算（checkpoint 第 14 轮、收尾 30 轮/2h/150k/62 次、硬停 40 轮/2.5h/185k/78 次），每轮记 usage + charged 累计。
+- `groq_proxy.py` — Groq 代理 shim（dev-run #9 起）：localhost:8080，把 kit 发的 model 名改写成 `openai/gpt-oss-120b` 再转发到 api.groq.com，**不重试任何请求**（429 原样透传 + 转发 Retry-After 头给 harness 决策），SSE 流式透传；`/v1/models` 本地回答；请求预算守卫 `GROQ_REQUEST_BUDGET` 默认 85 次上游尝试（探活含在内），耗尽回 400 `request_budget_exhausted` 作保底（12-14 起免费层 100 请求/天）。
 - `submission.yaml` — `google-cloud/gpt-oss-120b`（2026-12-05 19:15 大哥批准从占位模型切换；kit-check 第 4 次运行全部阶段 PASS，ready=false 只因缺 artifacts/）。
 - `requirements.txt` — `openai==3.26.1`、`websockets==15.0.1`。
 - `LICENSE` — Apache-2.0 全文。
