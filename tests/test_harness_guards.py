@@ -42,6 +42,14 @@ Covers the two failures that cost dev-run #6 its score:
   full 6 h job limit, killed with no deliverable on disk. The loop
   must force an early checkpoint deliverable, then wrap-up, then a
   hard stop with tools off -- whichever clock runs out first;
+* the behaviour layer (run #14): first clean completion, still 0 --
+  trimming erased the model's memory of its own actions, it looped
+  on re-exploration (ls/mkdir/read task.md repeated all run) and
+  ignored one-shot checkpoint/wrap-up orders. The harness keeps an
+  externalised progress state outside the trimmed history, calls
+  out / blocks exact repeat inspections, and repeats the
+  deliverable order every turn from the checkpoint until the zip
+  exists;
 * the single-retry-owner deadline discipline (run #13): layered
   retry waits blocked single turns for tens of minutes, the hard
   stop never got checked, and the step timeout killed the run with
@@ -432,13 +440,15 @@ class PromptBudgetTests(unittest.IsolatedAsyncioTestCase):
         # #12 added the second lesson: a near-ceiling request (7548)
         # monopolises the per-minute window and every turn waits on
         # 429s. Run #13 added the third: 6036 still hit the 200k/day
-        # cap at ~34 turns, so the pair sits at 5480 and the token
-        # budget counts requested size.
+        # cap at ~34 turns, so the token budget counts requested
+        # size. Run #14 ran 4200+1280 cleanly but truncated 6/30
+        # replies, so output rose to 1536 with prompt room kept:
+        # 5736 total, still ~34 attempts/day.
         self.assertLessEqual(
-            harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS, 5600
+            harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS, 5800
         )
-        # The output cap still leaves room for reasoning + a code turn.
-        self.assertGreaterEqual(harness.MAX_OUTPUT_TOKENS, 1024)
+        # The output cap leaves room for reasoning + a code turn.
+        self.assertGreaterEqual(harness.MAX_OUTPUT_TOKENS, 1536)
 
     async def test_trim_context_cuts_old_long_tool_results(self) -> None:
         session = FakeSession()
@@ -1100,7 +1110,8 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         # Run #12 explored for ~47 turns without writing anything.
         self.assertIn("do not re-read task.md", harness.SYSTEM)
         self.assertIn("batch independent inspections", harness.SYSTEM)
-        self.assertIn("Never read the same file twice", harness.SYSTEM)
+        self.assertIn("progress-state block", harness.SYSTEM)
+        self.assertIn("never repeat a", harness.SYSTEM)
         self.assertIn("first complete version", harness.SYSTEM)
 
 
@@ -1249,7 +1260,7 @@ class DeadlineRetryTests(unittest.IsolatedAsyncioTestCase):
     def test_pace_interval_scales_with_request_size(self) -> None:
         pair = harness.PROMPT_TOKEN_BUDGET + harness.MAX_OUTPUT_TOKENS
         interval = harness._pace_interval_sec(pair, 8_000.0)
-        self.assertAlmostEqual(interval, 43.1, places=1)
+        self.assertAlmostEqual(interval, 45.0, places=1)  # 5736 pair
         self.assertEqual(harness._pace_interval_sec(pair, 0.0), 0.0)
         self.assertEqual(harness._pace_interval_sec(100_000, 8_000.0), 75.0)
         self.assertEqual(harness._pace_interval_sec(10, 8_000.0), 10.0)
@@ -1309,6 +1320,184 @@ class DeadlineRetryTests(unittest.IsolatedAsyncioTestCase):
         session.exec_outputs = ["OK\n"]
         final = await harness.solve(session)  # type: ignore[arg-type]
         self.assertIn("exceeded the session deadline", final)
+
+
+class BehaviorGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Run #14: clean completion, score 0, model looped on repeats."""
+
+    def _patch_model(self, model) -> None:
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        self.addCleanup(lambda: setattr(harness, "choose_model", old))
+
+    async def test_progress_state_injected_updated_and_untrimmable(self) -> None:
+        model = ScriptedModel(
+            [
+                _tool_reply("ls templates"),
+                _reply(
+                    "",
+                    calls=[
+                        {
+                            "id": "c2",
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": "/app/output/gen.py", "content": "x=1"}
+                            ),
+                        }
+                    ],
+                    finish="tool_calls",
+                ),
+                _reply("Done."),
+            ]
+        )
+        self._patch_model(model)
+        session = FakeSession()
+        session.instruction = f"Write your deliverable to `{DELIVERABLE}`."
+        session.exec_outputs = ["ok\n", "OK\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(final, "Done.")
+        # State rides right after the instruction from the first request.
+        state0 = model.seen_messages[0][2]["content"]
+        self.assertIn("harness progress state", state0)
+        self.assertIn(DELIVERABLE, state0)
+        self.assertIn("nothing yet", state0)
+        # By the third request it remembers the ls and the written file.
+        state2 = model.seen_messages[2][2]["content"]
+        self.assertIn("ls templates", state2)
+        self.assertIn("gen.py", state2)
+        self.assertIn("do NOT repeat", state2)
+        # The trimmer never touches the user-role state block.
+        messages: list[dict] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "instruction"},
+            {"role": "user", "content": state2},
+        ] + [
+            {"role": "tool", "content": "y" * 3000} for _ in range(6)
+        ]
+        for _ in range(10):
+            if not await harness._trim_context(session, messages, "test"):  # type: ignore[arg-type]
+                break
+        self.assertEqual(messages[2]["content"], state2)
+
+    async def test_repeat_inspections_warned_then_blocked(self) -> None:
+        def read_reply() -> harness.ModelReply:
+            return _reply(
+                "",
+                calls=[
+                    {
+                        "id": "r1",
+                        "name": "read_file",
+                        "arguments": json.dumps({"path": "/app/task.md"}),
+                    }
+                ],
+                finish="tool_calls",
+            )
+
+        model = ScriptedModel(
+            [
+                read_reply(),
+                read_reply(),  # 2nd read: blocked, not executed
+                _tool_reply("ls templates"),
+                _tool_reply("ls templates | head -n 200"),  # same step: warn
+                _tool_reply("ls templates"),  # 3rd: blocked
+                _reply("Done."),
+            ]
+        )
+        self._patch_model(model)
+        session = FakeSession()
+        session.files["/app/task.md"] = b"spec"
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(final, "Done.")
+        # ls actually executed twice; the 3rd was refused in-harness.
+        ls_calls = [c for c in session.exec_calls if c.startswith("ls templates")]
+        self.assertEqual(len(ls_calls), 2)
+        tool_texts = [
+            str(m.get("content", ""))
+            for req in model.seen_messages
+            for m in req
+            if m.get("role") == "tool"
+        ]
+        self.assertTrue(any("BLOCKED repeat" in t for t in tool_texts))
+        self.assertTrue(any("REPEAT x2" in t for t in tool_texts))
+        self.assertTrue(
+            any("repeat blocked" in log for log in session.logs)
+        )
+
+    def test_repeat_verdict_thresholds_and_keys(self) -> None:
+        ls = {"name": "bash", "arguments": json.dumps({"command": "ls templates"})}
+        entry = ["bash ls templates", 1, 3, "exit code 0"]
+        # 2nd inspection warns in explore, blocks in wrap-up; 3rd blocks.
+        self.assertEqual(harness._repeat_verdict(ls, entry, "explore"), "warn")
+        self.assertEqual(harness._repeat_verdict(ls, entry, "wrapup"), "block")
+        entry[1] = 2
+        self.assertEqual(harness._repeat_verdict(ls, entry, "explore"), "block")
+        # Zip verification is never blocked.
+        verify = {
+            "name": "bash",
+            "arguments": json.dumps({"command": "unzip -l output/submission.zip"}),
+        }
+        self.assertEqual(
+            harness._repeat_verdict(verify, entry, "wrapup"), "warn"
+        )
+        # Cosmetic pipe variants share a key; generator re-runs get a
+        # fresh key after a write (generation bump), inspections don't.
+        piped = {
+            "name": "bash",
+            "arguments": json.dumps({"command": "ls  templates | head -5"}),
+        }
+        self.assertEqual(
+            harness._call_key(ls, 0), harness._call_key(piped, 7)
+        )
+        gen = {
+            "name": "bash",
+            "arguments": json.dumps({"command": "python3 gen.py"}),
+        }
+        self.assertNotEqual(
+            harness._call_key(gen, 0), harness._call_key(gen, 1)
+        )
+
+    async def test_checkpoint_reminder_repeats_until_deliverable(self) -> None:
+        model = ScriptedModel(
+            [
+                _tool_reply("ls a"),
+                _tool_reply("ls b"),
+                _tool_reply("ls c"),
+                _reply("Done, zip verified."),
+            ]
+        )
+        self._patch_model(model)
+        old = harness.CHECKPOINT_TURN
+        harness.CHECKPOINT_TURN = 1
+        self.addCleanup(lambda: setattr(harness, "CHECKPOINT_TURN", old))
+        session = FakeSession()
+        session.instruction = f"Write your deliverable to `{DELIVERABLE}`."
+        # tool, checkpoint check, tool, reminder check, tool,
+        # present check, guard check
+        session.exec_outputs = [
+            "ok\n", "MISSING\n", "ok\n", "MISSING\n", "ok\n", "OK\n", "OK\n",
+        ]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertIn("Done, zip verified", final)
+        req2 = str(model.seen_messages[1][-1].get("content", ""))
+        self.assertIn("Budget checkpoint", req2)
+        req3 = str(model.seen_messages[2][-1].get("content", ""))
+        self.assertIn("CHECKPOINT REMINDER #1", req3)
+        self.assertIn(DELIVERABLE, req3)
+        self.assertIn("only", req3)
+        # Once the zip exists the reminder is gone from the request.
+        req4 = str(model.seen_messages[3])
+        self.assertNotIn("REMINDER", req4)
+        self.assertTrue(
+            any("deliverable reminder #1" in log for log in session.logs)
+        )
+        self.assertTrue(
+            any("reminders stop" in log for log in session.logs)
+        )
+        # State block tracked the deliverable status along the way.
+        self.assertIn(
+            "missing", model.seen_messages[2][2]["content"]
+        )
+        self.assertIn(": ok", model.seen_messages[3][2]["content"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

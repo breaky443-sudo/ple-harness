@@ -234,13 +234,15 @@ class ConfigTests(unittest.TestCase):
         # Groq free tier: prompt budget + output cap must stay well
         # under the 8,000 single-request ceiling or every late turn
         # 413s (run #10) / monopolises the per-minute window (run #12)
-        # / hits the 200k/day cap at ~34 turns (run #13).
-        self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "1280")
+        # / hits the 200k/day cap at ~34 turns (run #13). Run #14
+        # truncated 6/30 replies at 1280, so output is 1536 with the
+        # prompt budget kept (5736 total, ~34 attempts/day).
+        self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "1536")
         self.assertEqual(cfg["env"]["PROMPT_TOKEN_BUDGET"], "4200")
         self.assertLessEqual(
             int(cfg["env"]["MAX_OUTPUT_TOKENS"])
             + int(cfg["env"]["PROMPT_TOKEN_BUDGET"]),
-            5600,
+            5800,
         )
 
     def test_required_files_and_license_headers(self) -> None:
