@@ -57,7 +57,15 @@ Covers the two failures that cost dev-run #6 its score:
   deadline, a long Retry-After (dead daily quota) stops gracefully
   instead of being waited out, attempts are budgeted against the
   100 requests/day cap, and requests are paced against the
-  per-minute window instead of eating a 429 every turn.
+  per-minute window instead of eating a 429 every turn;
+* the truncation layer (run #15): reasoning_effort "high" with a
+  1536 output cap truncated 10 replies before any tool call was
+  emitted, and the "continue where it stopped" nudge invited the
+  same giant reply again. gpt-oss now gets explicit "low" effort
+  (omitting it lets the evaluation gateway default back to
+  "high"), truncated tool-less replies are discarded and answered
+  with an escalating small-step correction, and write_file grows
+  files by append=true chunks.
 """
 
 import asyncio
@@ -581,7 +589,9 @@ class DeliverableGuardTests(unittest.IsolatedAsyncioTestCase):
         nudge = model.seen_messages[2][-1]["content"]
         self.assertIn("0 bytes", nudge)
         self.assertIn("touch", nudge)
-        self.assertIn("zip -r output/submission.zip output", nudge)
+        # Small-step rebuild (run #15): append chunks, explicit zip.
+        self.assertIn("append=true", nudge)
+        self.assertIn("listed explicitly", nudge)
         self.assertIn("Done, rebuilt and verified.", final)
 
     async def test_valid_deliverable_ends_run_immediately(self) -> None:
@@ -1113,6 +1123,9 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("progress-state block", harness.SYSTEM)
         self.assertIn("never repeat a", harness.SYSTEM)
         self.assertIn("first complete version", harness.SYSTEM)
+        # Run #15: tool call first, files in append chunks.
+        self.assertIn("tool call first", harness.SYSTEM)
+        self.assertIn("append=true", harness.SYSTEM)
 
 
 
@@ -1484,6 +1497,13 @@ class BehaviorGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("CHECKPOINT REMINDER #1", req3)
         self.assertIn(DELIVERABLE, req3)
         self.assertIn("only", req3)
+        # Small-step wording (run #15) and the one-shot checkpoint
+        # order leaves the prompt once the reminder rides.
+        self.assertIn("append=true", req3)
+        self.assertIn("one file per turn", req3)
+        self.assertNotIn(
+            "Budget checkpoint", str(model.seen_messages[2])
+        )
         # Once the zip exists the reminder is gone from the request.
         req4 = str(model.seen_messages[3])
         self.assertNotIn("REMINDER", req4)
@@ -1498,6 +1518,165 @@ class BehaviorGuardTests(unittest.IsolatedAsyncioTestCase):
             "missing", model.seen_messages[2][2]["content"]
         )
         self.assertIn(": ok", model.seen_messages[3][2]["content"])
+
+class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Run #15: replies truncated before the tool call, score 0."""
+
+    def _patch_model(self, model) -> None:
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        self.addCleanup(lambda: setattr(harness, "choose_model", old))
+
+    def _truncated(self) -> harness.ModelReply:
+        return _reply("GIANT PLAN " * 100, finish="length")
+
+    async def test_truncated_reply_corrected_not_continued(self) -> None:
+        model = ScriptedModel(
+            [
+                self._truncated(),
+                _reply(
+                    "",
+                    calls=[
+                        {
+                            "id": "c1",
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {
+                                    "path": "/app/output/a.md",
+                                    "content": "chunk one\n",
+                                }
+                            ),
+                        }
+                    ],
+                    finish="tool_calls",
+                ),
+                _reply("Done."),
+            ]
+        )
+        self._patch_model(model)
+        session = FakeSession()
+        session.instruction = f"Write your deliverable to `{DELIVERABLE}`."
+        session.exec_outputs = ["OK\n"]  # deliverable guard check
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(final, "Done.")
+        req2 = str(model.seen_messages[1])
+        # Correction, not continuation; partial text discarded.
+        self.assertIn("truncated before any tool call", req2)
+        self.assertIn("append=true", req2)
+        self.assertIn("ONE tool call", req2)
+        self.assertNotIn("GIANT PLAN", req2)
+        self.assertNotIn("continue where it stopped", req2)
+        self.assertTrue(
+            any("truncated tool-less reply #1" in log for log in session.logs)
+        )
+        # Once a tool call lands, the correction leaves the prompt.
+        self.assertNotIn(
+            "truncated before any tool call", str(model.seen_messages[2])
+        )
+
+    async def test_consecutive_truncations_escalate_not_end_run(self) -> None:
+        model = ScriptedModel(
+            [self._truncated() for _ in range(4)]
+            + [_tool_reply("ls output"), _reply("Done.")]
+        )
+        self._patch_model(model)
+        session = FakeSession()
+        session.instruction = f"Write your deliverable to `{DELIVERABLE}`."
+        session.exec_outputs = ["ok\n", "OK\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        # Four truncations exceed MAX_NUDGES but must not end the
+        # run; the budget clocks bound recovery, not the nudge cap.
+        self.assertEqual(final, "Done.")
+        req5 = model.seen_messages[4]
+        escalations = [
+            m for m in req5 if "in a row" in str(m.get("content", ""))
+        ]
+        self.assertEqual(len(escalations), 1)  # updated in place
+        self.assertIn("Truncated again (4 in a row)", escalations[0]["content"])
+        self.assertIn("ONLY one tool call", escalations[0]["content"])
+
+    async def test_reasoning_effort_low_env_override_and_off(self) -> None:
+        chunks = [
+            FakeChunk([_choice(_delta("hi"), finish="stop")]),
+            FakeChunk(
+                usage=SimpleNamespace(
+                    prompt_tokens=10,
+                    completion_tokens=5,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+                )
+            ),
+        ]
+        old_model = harness.MODEL
+        old_env = os.environ.pop("REASONING_EFFORT", None)
+        harness.MODEL = "gpt-oss-120b"
+        try:
+            for env_value, expected in (
+                (None, "low"),  # gpt-oss default: never "high" (#15)
+                ("medium", "medium"),
+                ("off", None),  # field omitted entirely
+            ):
+                if env_value is None:
+                    os.environ.pop("REASONING_EFFORT", None)
+                else:
+                    os.environ["REASONING_EFFORT"] = env_value
+                seen: list[dict] = []
+                sys.modules["openai"] = FakeOpenAIModule(chunks, seen)  # type: ignore[assignment]
+                try:
+                    model = harness.OpenAIModel()
+                    await model.complete(
+                        [{"role": "user", "content": "hi"}],
+                        harness.TOOLS,
+                        tool_choice="auto",
+                        timeout=None,
+                    )
+                finally:
+                    del sys.modules["openai"]
+                if expected is None:
+                    self.assertNotIn("reasoning_effort", seen[0])
+                else:
+                    self.assertEqual(seen[0]["reasoning_effort"], expected)
+        finally:
+            harness.MODEL = old_model
+            if old_env is None:
+                os.environ.pop("REASONING_EFFORT", None)
+            else:
+                os.environ["REASONING_EFFORT"] = old_env
+
+    async def test_write_file_append_chunks(self) -> None:
+        session = FakeSession()
+        path = "/app/output/design_basis.md"
+
+        def call(content: str, append: bool | None = None) -> dict:
+            args: dict = {"path": path, "content": content}
+            if append is not None:
+                args["append"] = append
+            return {
+                "id": "w1",
+                "name": "write_file",
+                "arguments": json.dumps(args),
+            }
+
+        # Append to a missing file creates it.
+        session.exec_outputs = ["MISSING\n"]
+        result = await harness.run_tool(session, call("one\n", append=True))  # type: ignore[arg-type]
+        self.assertIn("appended", result)
+        self.assertEqual(session.files[path], b"one\n")
+        # Append to an existing text file concatenates.
+        session.exec_outputs = ["EXISTS\n"]
+        result = await harness.run_tool(session, call("two\n", append=True))  # type: ignore[arg-type]
+        self.assertIn("now 8 bytes", result)
+        self.assertEqual(session.files[path], b"one\ntwo\n")
+        # No append flag still overwrites.
+        result = await harness.run_tool(session, call("fresh\n"))  # type: ignore[arg-type]
+        self.assertIn("wrote 6 bytes", result)
+        self.assertEqual(session.files[path], b"fresh\n")
+        # Binary targets are refused, file untouched.
+        session.files[path] = b"\x00\x01\x02"
+        session.exec_outputs = ["EXISTS\n"]
+        result = await harness.run_tool(session, call("x", append=True))  # type: ignore[arg-type]
+        self.assertTrue(result.startswith("error:"))
+        self.assertEqual(session.files[path], b"\x00\x01\x02")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
