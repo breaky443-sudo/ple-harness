@@ -240,10 +240,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "1536")
         self.assertEqual(cfg["env"]["PROMPT_TOKEN_BUDGET"], "4200")
         # Run #15: reasoning_effort "high" + 1536 cap truncated 10
-        # turns before any tool call. Explicit "low" -- omitting it
-        # lets the evaluation gateway default gpt-oss back to
-        # "high" (upstream docs/models.md).
-        self.assertEqual(cfg["env"]["REASONING_EFFORT"], "low")
+        # turns before any tool call; run #16: "low" rushed a
+        # placeholder empty-folder zip. Explicit "medium" --
+        # omitting it lets the evaluation gateway default gpt-oss
+        # back to "high" (upstream docs/models.md).
+        self.assertEqual(cfg["env"]["REASONING_EFFORT"], "medium")
         self.assertLessEqual(
             int(cfg["env"]["MAX_OUTPUT_TOKENS"])
             + int(cfg["env"]["PROMPT_TOKEN_BUDGET"]),

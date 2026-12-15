@@ -61,11 +61,20 @@ Covers the two failures that cost dev-run #6 its score:
 * the truncation layer (run #15): reasoning_effort "high" with a
   1536 output cap truncated 10 replies before any tool call was
   emitted, and the "continue where it stopped" nudge invited the
-  same giant reply again. gpt-oss now gets explicit "low" effort
+  same giant reply again. gpt-oss gets an explicit effort level
   (omitting it lets the evaluation gateway default back to
   "high"), truncated tool-less replies are discarded and answered
   with an escalating small-step correction, and write_file grows
-  files by append=true chunks.
+  files by append=true chunks;
+* the content gate (run #16): first workflow success, still 0 --
+  at reasoning "low" the model rushed a placeholder to a wrong
+  relative path, zipped an empty folder (output/ + output/.keep)
+  and declared done after 7 requests; the existence check waved
+  it through. The deliverable check now inspects zip contents
+  (hollow = no real file, incomplete = required files named in
+  the instruction missing), hollow/incomplete keeps the reminder
+  riding and bounces done-claims back to work (done gate, capped),
+  and effort is rebalanced to "medium".
 """
 
 import asyncio
@@ -610,32 +619,38 @@ class DeliverableGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final, "Done.")
 
     async def test_invalid_deliverable_exhausts_nudges_then_ends(self) -> None:
-        """The guard must not loop forever if the model cannot rebuild."""
-        model = ScriptedModel(
-            [
-                _tool_reply("ls"),
-                _reply("Summary one."),
-                _tool_reply("touch output/submission.zip"),
-                _reply("Summary two."),
-                _tool_reply("touch output/submission.zip"),
-                _reply("Summary three."),
-            ]
-        )
+        """The done gate must not loop forever if the model cannot rebuild."""
+        cap = harness.MAX_DELIVERABLE_NUDGES
+        replies: list[harness.ModelReply] = [_tool_reply("ls")]
+        outputs = ["ok\n"]
+        for n in range(cap + 1):
+            replies.append(_reply(f"Summary {n + 1}."))
+            outputs.append("INVALID\n")
+            if n < cap:
+                replies.append(_tool_reply("touch output/submission.zip"))
+                outputs.append("ok\n")
+        model = ScriptedModel(replies)
         old = harness.choose_model
         harness.choose_model = lambda: model  # type: ignore[assignment]
+        # Isolate the done gate: with cap=6 the script runs past
+        # CHECKPOINT_TURN, whose per-turn checks would also exec.
+        old_checkpoint = harness.CHECKPOINT_TURN
+        harness.CHECKPOINT_TURN = 1000
+        self.addCleanup(setattr, harness, "CHECKPOINT_TURN", old_checkpoint)
         try:
             session = self._session()
-            session.exec_outputs = [
-                "ok\n", "INVALID\n", "ok\n", "INVALID\n", "ok\n", "INVALID\n",
-            ]
+            session.exec_outputs = outputs
             final = await harness.solve(session)  # type: ignore[arg-type]
         finally:
             harness.choose_model = old
-        self.assertEqual(len(self._guard_checks(session)), 3)
-        self.assertEqual(len(model.seen_messages), 6)
-        self.assertIn("Summary three.", final)
+        # One guard check per done-claim: cap bounces, then it ends.
+        self.assertEqual(len(self._guard_checks(session)), cap + 1)
+        self.assertIn(f"Summary {cap + 1}.", final)
         self.assertTrue(
             any("deliverable guard" in log for log in session.logs)
+        )
+        self.assertTrue(
+            any("done gate bounce" in log for log in session.logs)
         )
 
     def test_deliverable_path_parsed_from_instruction(self) -> None:
@@ -656,22 +671,33 @@ class DeliverableGuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_check_deliverable_maps_statuses(self) -> None:
         session = FakeSession()
-        for output, want in [
-            ("MISSING\n", "missing"),
-            ("EMPTY\n", "empty"),
-            ("OK\n", "ok"),
-            ("OK_BASIC\n", "ok_basic"),
-            ("INVALID\n", "invalid"),
-            ("garbage\n", "uncheckable"),
+        for output, want, want_detail in [
+            ("MISSING\n", "missing", ""),
+            ("EMPTY\n", "empty", ""),
+            ("OK 5 files\n", "ok", "5 files"),
+            ("OK_BASIC\n", "ok_basic", ""),
+            ("HOLLOW entries: output/, output/.keep\n", "hollow",
+             "entries: output/, output/.keep"),
+            ("INCOMPLETE missing: a.xlsx, b.pdf\n", "incomplete",
+             "missing: a.xlsx, b.pdf"),
+            ("INVALID\n", "invalid", ""),
+            ("garbage\n", "uncheckable", ""),
         ]:
             session.exec_outputs = [output]
-            got = await harness._check_deliverable(session, DELIVERABLE)  # type: ignore[arg-type]
+            got, detail = await harness._check_deliverable(session, DELIVERABLE)  # type: ignore[arg-type]
             self.assertEqual(got, want)
+            self.assertEqual(detail, want_detail)
+        # Required files ride into the container check command.
+        session.exec_outputs = ["OK 5 files\n"]
+        await harness._check_deliverable(  # type: ignore[arg-type]
+            session, DELIVERABLE, ["a.xlsx", "b.pdf"]
+        )
+        self.assertIn("'a.xlsx,b.pdf'", session.exec_calls[-1])
 
     async def test_check_deliverable_fails_open_on_exec_error(self) -> None:
         session = FakeSession()
         session.exec_raises = True
-        got = await harness._check_deliverable(session, DELIVERABLE)  # type: ignore[arg-type]
+        got, _detail = await harness._check_deliverable(session, DELIVERABLE)  # type: ignore[arg-type]
         self.assertEqual(got, "uncheckable")
 
 
@@ -1126,6 +1152,11 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         # Run #15: tool call first, files in append chunks.
         self.assertIn("tool call first", harness.SYSTEM)
         self.assertIn("append=true", harness.SYSTEM)
+        # Run #16: absolute paths, inspect templates, unzip -l
+        # self-check before the summary.
+        self.assertIn("absolute paths", harness.SYSTEM)
+        self.assertIn("templates/", harness.SYSTEM)
+        self.assertIn("unzip -l", harness.SYSTEM)
 
 
 
@@ -1519,6 +1550,172 @@ class BehaviorGuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(": ok", model.seen_messages[3][2]["content"])
 
+class ContentGateTests(unittest.IsolatedAsyncioTestCase):
+    """Run #16: empty-folder zip waved through, done after 7 requests."""
+
+    REQUIRED = [
+        "lateral_schedule.xlsx",
+        "diaphragm_plan.dxf",
+        "constraint_register.xlsx",
+        "calculations.pdf",
+        "design_basis.md",
+    ]
+
+    def _session(self) -> FakeSession:
+        session = FakeSession()
+        listed = "\n".join(
+            f"**{n}. `{name}`** -- description"
+            for n, name in enumerate(self.REQUIRED, 1)
+        )
+        session.instruction = (
+            "You are working in /filesystem/task. Write your "
+            f"deliverable to `{DELIVERABLE}` containing exactly "
+            f"these five files:\n{listed}\nRead `task.md` first; "
+            "templates are in `templates/`."
+        )
+        return session
+
+    def _patch_model(self, model) -> None:
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        self.addCleanup(lambda: setattr(harness, "choose_model", old))
+
+    def test_required_files_parsed_from_instruction(self) -> None:
+        session = self._session()
+        self.assertEqual(
+            harness._required_files(session.instruction), self.REQUIRED
+        )
+        # Conservative fallback: backtick deliverable names only --
+        # not task.md, not templates, not the zip itself.
+        self.assertEqual(
+            harness._required_files(
+                "Deliver `report.pdf` and `data.csv`; read `task.md` "
+                "and `schedule_template.xlsx`; zip into "
+                "`output/submission.zip`."
+            ),
+            ["report.pdf", "data.csv"],
+        )
+        self.assertEqual(
+            harness._required_files("Write the deliverable, then summarise."),
+            [],
+        )
+
+    def test_zip_check_script_on_real_zips(self) -> None:
+        """The container check itself, run locally on real archives."""
+        import subprocess
+        import tempfile
+        import zipfile
+
+        def check(path: str, required: list[str]) -> tuple[int, str]:
+            run = subprocess.run(
+                [
+                    sys.executable, "-c", harness._ZIP_CHECK_SCRIPT,
+                    path, ",".join(required),
+                ],
+                capture_output=True, text=True,
+            )
+            return run.returncode, run.stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "submission.zip")
+            # Run #16 exactly: empty dir + .keep.
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("output/", "")
+                z.writestr("output/.keep", "")
+            code, out = check(path, self.REQUIRED)
+            self.assertEqual(code, 0)
+            self.assertEqual(out, "HOLLOW entries: output/, output/.keep")
+            # One real file, one 0-byte required file: both defects
+            # named (0-byte counts as missing).
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("output/lateral_schedule.xlsx", b"x" * 100)
+                z.writestr("output/design_basis.md", b"")
+            code, out = check(path, self.REQUIRED)
+            self.assertTrue(out.startswith("INCOMPLETE missing: "), out)
+            self.assertIn("diaphragm_plan.dxf", out)
+            self.assertIn("design_basis.md", out)
+            self.assertNotIn("lateral_schedule.xlsx", out)
+            # All five real, nested under output/: ok.
+            with zipfile.ZipFile(path, "w") as z:
+                for name in self.REQUIRED:
+                    z.writestr(f"output/{name}", b"x" * 50)
+            self.assertEqual(check(path, self.REQUIRED), (0, "OK 5 files"))
+            # No required list: any real file passes, hollow does not.
+            self.assertEqual(check(path, []), (0, "OK 5 files"))
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr(".gitkeep", "")
+            self.assertTrue(check(path, [])[1].startswith("HOLLOW"))
+            # Not a zip at all: nonzero exit, shell reports INVALID.
+            with open(path, "wb") as fh:
+                fh.write(b"not a zip at all........")
+            self.assertNotEqual(check(path, self.REQUIRED)[0], 0)
+
+    async def test_hollow_then_incomplete_bounced_then_ok(self) -> None:
+        """Done-claims bounce until the zip holds the real files."""
+        model = ScriptedModel(
+            [
+                _tool_reply("cd /filesystem/task && zip -r output/submission.zip output"),
+                _reply("Done, placeholder zipped."),
+                _tool_reply("python3 build.py"),
+                _reply("Done, schedule written."),
+                _tool_reply("python3 finish.py && unzip -l output/submission.zip"),
+                _reply("Done, all five files verified."),
+            ]
+        )
+        self._patch_model(model)
+        session = self._session()
+        session.exec_outputs = [
+            "ok\n",
+            "HOLLOW entries: output/, output/.keep\n",
+            "ok\n",
+            "INCOMPLETE missing: diaphragm_plan.dxf, calculations.pdf\n",
+            "ok\n",
+            "OK 5 files\n",
+        ]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertIn("Done, all five files verified.", final)
+        bounce1 = model.seen_messages[2][-1]["content"]
+        self.assertIn("no real files", bounce1)
+        self.assertIn("output/.keep", bounce1)
+        self.assertIn("absolute paths", bounce1)
+        self.assertIn("unzip -l", bounce1)
+        bounce2 = model.seen_messages[4][-1]["content"]
+        self.assertIn("missing: diaphragm_plan.dxf, calculations.pdf", bounce2)
+        self.assertTrue(
+            any("done gate bounce #1" in log for log in session.logs)
+        )
+        self.assertTrue(
+            any("done gate bounce #2" in log for log in session.logs)
+        )
+
+    async def test_done_gate_not_bypassed_by_prose_nudge_cap(self) -> None:
+        """Exhausted prose nudges must not wave a hollow zip through."""
+        model = ScriptedModel(
+            [
+                _reply("Plan one."),
+                _reply("Plan two."),
+                _reply("Plan three."),
+                _tool_reply("zip -r output/submission.zip output"),
+                _reply("Done."),
+                _tool_reply("python3 build.py"),
+                _reply("Done for real."),
+            ]
+        )
+        self._patch_model(model)
+        session = self._session()
+        session.exec_outputs = [
+            "ok\n",
+            "HOLLOW entries: output/, output/.keep\n",
+            "ok\n",
+            "OK 5 files\n",
+        ]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertIn("Done for real.", final)
+        self.assertTrue(
+            any("done gate bounce #1" in log for log in session.logs)
+        )
+
+
 class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
     """Run #15: replies truncated before the tool call, score 0."""
 
@@ -1595,7 +1792,7 @@ class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Truncated again (4 in a row)", escalations[0]["content"])
         self.assertIn("ONLY one tool call", escalations[0]["content"])
 
-    async def test_reasoning_effort_low_env_override_and_off(self) -> None:
+    async def test_reasoning_effort_medium_env_override_and_off(self) -> None:
         chunks = [
             FakeChunk([_choice(_delta("hi"), finish="stop")]),
             FakeChunk(
@@ -1611,8 +1808,10 @@ class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
         harness.MODEL = "gpt-oss-120b"
         try:
             for env_value, expected in (
-                (None, "low"),  # gpt-oss default: never "high" (#15)
-                ("medium", "medium"),
+                # gpt-oss default: "medium" -- never "high" (#15
+                # truncation), no longer "low" (#16 rushed).
+                (None, "medium"),
+                ("low", "low"),
                 ("off", None),  # field omitted entirely
             ):
                 if env_value is None:
