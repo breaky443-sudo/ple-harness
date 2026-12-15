@@ -448,3 +448,18 @@ PASS in 0.58s
   - **导出保底配合核对**：harness 硬停 2.5 小时（从 solve 开始）+ setup/verifier，距 175 分钟 step 超时约 25 分钟余量；validate/upload 的 `if: always()` + job 215 分钟不变。这次 harness 能自己结束，导出不再依赖 step 超时兜底。
 - **验证**：test_harness_guards.py **44/44**（新增 9：额度墙优雅收尾零重试、重试等待超 deadline 不等、瞬态重试上限 3 次退避 5/15/30、代理守卫拒绝优雅收尾、attempts 时钟收尾→硬停、pacing 间隔公式、pacing 实际间隔调用、deadline gate 强制只总结、挂死调用被 deadline 截断优雅收尾；413/坏 JSON 耗尽断言改优雅收尾）；test_groq_proxy.py **11 过**（429 透传零重试 + Retry-After 转发、预算计数改单次尝试语义；2 skip 同前沙箱原因）；smoke **6/6**（env 断言 1280/4200、合计 ≤5600）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
 - 待传文件：harness.py、groq_proxy.py、submission.yaml、.github/workflows/dev-run.yml、tests/test_harness_guards.py、tests/test_groq_proxy.py、tests/smoke_test.py、README.md、PROGRESS.md。传完触发 dev-run #14（今天只有 100 次请求，省着用）。
+
+## Step 16 — dev-run #14 结果与行为层修复（2026-12-15）
+
+- **dev-run #14（run 49202530968，2026-12-14，32m43s）第一次正常完成**：status ok（1515s），30 轮、36 次 attempt、**零 429**（pacing 生效），checkpoint 第 14 轮 / 收尾第 24 轮（charged 155k）/ 硬停第 30 轮（190k）全部按时触发，会话正常结束、artifacts 导出。请求用量约 37 次（含探活），远在守卫内。**基础设施通了。**
+- **分数仍 0.000**：交付物从头到尾 missing，`output/` 下没文件，capture.json files 为空，评分器不读 final_message.md（模型还在总结里幻觉了一整套已交付的五件套）。第 28 轮才写生成脚本、第 29 轮运行，产出没进交付位置，submission.zip 始终没建。
+- **行为病理（日志实锤）**：反复探索打转——`ls -R` ×4、`ls templates` ×5、`mkdir output` ×5、task.md 读 2 次（明令不要重读还是读了）；checkpoint（14 轮）和收尾（24 轮）指令被无视，继续探索。根源：prompt 预算 4200、固定成本约 3160，只剩约 1000 给历史，裁剪频繁 stub/丢弃旧轮次，模型忘了自己做过什么，于是重做；一次性指令同样被裁掉遗忘。输出 1280 上限多轮撞满（第 6/9/19/20/21/25 轮截断），坏 JSON 5 次（恢复逻辑每次救回）。
+- **额度账**：charged 按 requested size 计，36 次 attempt ≈196k，贴 200k/天上限。**token 预算是真约束，一天一轮、约 34 次 attempt 封顶**——单轮质量 > 轮数。
+- **交付路径核实（查 kit/任务说明，非猜测）**：instruction 明写交付到 `.../output/submission.zip`，内含恰好五件（lateral_schedule.xlsx、diaphragm_plan.dxf、constraint_register.xlsx、calculations.pdf、design_basis.md）；verifier 的 test.sh / adapter_config.json 读的正是这个绝对路径。harness 解析出的路径与之一致——**路径没说错，是模型没把产出写进去**（脚本在 /tmp、产出不在 output/、从未打包）。修复因此强化「只有这个 zip 被评分、文件写进 output/ 再逐个打包」在状态块和每次提醒里的存在感。
+- **修复（本地提交，待传；不触发运行）**：
+  - **状态外置**：`ProgressState` 维护已执行动作（去重 + 重复计数）、已写文件、交付物状态、当前阶段，渲染成约 250 token 的状态块注入 instruction 之后、每轮原地更新。user 角色消息，裁剪器只动 tool/assistant 历史，**状态块永不被裁**。模型忘了，状态替它记着。
+  - **防重复守卫**：同一调用（bash 归一化：折叠空白、去尾部 `| head/tail`，#14 的 `ls -R` 带不带 head 算同一步）第 2 次起在工具结果里点明「做过了、结果是 X、往下走」；read_file / mkdir 第 2 次起**不执行**（规格已在 prompt、目录已存在，重复纯浪费 attempt），其它探索类（ls/cat/grep 等）第 3 次起不执行、收尾阶段第 2 次起不执行，拦截观察直接命令写交付物。动作类（跑脚本）永不拦截、只警告；write_file 编辑后重跑生成器算新步（generation 计数）；验证 zip 本身永不拦截。**收尾不硬禁探索**——模型可能还需一个规格值，bash 也绕得过 read_file 禁令；禁的是重复探索，这正是 #14 的病。
+  - **checkpoint 强制力**：checkpoint 提前 14 → **10 轮**（还剩约 24 次 attempt 可回收）；从 checkpoint 起**每轮在盘上查交付物**（一次 exec，不花模型轮次），missing 时具体动作提醒（写进 output/ → 逐个文件打包 → unzip -l 验证，写明 /tmp 脚本和别处文件不算）**每轮重复注入**、同一条消息原地升级计数、置于请求尾部，交付物出现即撤下。状态块同步显示交付状态。
+  - **输出上限再平衡**：1280 → **1536**（+20% 推理+代码轮空间），prompt 预算保持 **4200**，合计 5480 → **5736**，attempts 仍约 34/天（196k/5736），pacing 约 45 秒/轮，收尾 150k ≈ 第 26 次 attempt、硬停 185k ≈ 第 32 次，都在日墙之前。否决 3900+1792：历史空间跌破约 750 token（还没算状态块），加重正是打转根源的失忆；记忆问题由状态块治，不靠加大 prompt。submission.yaml env 同步（只动 env + 注释，model_api 没动），smoke 断言同步。
+- **验证**：test_harness_guards.py **48/48**（新增 4：状态块注入/更新/不可裁、重复探索警告→拦截、拦截阈值与 key 归一化、checkpoint 提醒重复注入直到交付出现；更新 3：请求体积、system 纪律、pacing 间隔）；smoke 6/6（env 断言 1536/4200、合计 ≤5800）；test_groq_proxy.py 11 过（2 skip，同前沙箱原因）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
+- 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。上传和 dev-run #15 等主代理确认（动额度前复核 Groq Limits 页）。

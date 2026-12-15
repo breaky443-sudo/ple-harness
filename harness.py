@@ -76,7 +76,7 @@ Guardrails (from DESIGN.md stage B)
   non-streaming 7B reply at ~4 tok/s can take longer than that to produce
   its first byte. Streaming also makes the client's 1800 s timeout apply
   per chunk instead of per request.
-* ``MAX_OUTPUT_TOKENS`` caps one reply (default 1280): at ~4 tok/s a
+* ``MAX_OUTPUT_TOKENS`` caps one reply (default 1536): at ~4 tok/s a
   32000-token reply needs 2+ hours and is killed by the 1800 s wall on
   every attempt, then retried from scratch. A reply cut off by the cap is
   continued with a nudge, so capping costs turns, not work. On Groq the
@@ -92,17 +92,20 @@ Guardrails (from DESIGN.md stage B)
   5500+2048 monopolised the minute window (run #12: 223 waits), then
   4500+1536=6036 still hit the 200k/day cap at ~34 turns (run #13:
   34 x ~6036 ~= 205k requested), which says the daily cap is charged
-  close to the requested size, not the smaller actual usage. Now
-  4200+1280=5480: ~32% under the ceiling, paced at ~43 s/turn against
-  the minute window, and the token budget below counts requested
-  size so wrap-up fires before the daily wall, not at it. A 413 is
+  close to the requested size, not the smaller actual usage. Run #14
+  ran 4200+1280=5480 cleanly (36 attempts, zero 429s) but the 1280
+  cap truncated 6 of 30 replies and 5 tool calls arrived as bad JSON,
+  so the pair is rebalanced to 4200+1536=5736: prompt room is kept
+  (cutting it worsens the amnesia below), attempts stay ~34/day, and
+  the token budget counts requested size so wrap-up fires before the
+  daily wall, not at it. A 413 is
   not fatal: the loop trims harder, shrinks the output cap and
   retries.
 * Turn / time / token / attempt budgets with an early checkpoint
   (run #12: the model worked ~47 turns over 6 hours, throttled the
   whole way, and was killed by the job limit with NO deliverable on
   disk -- all of it lost; run #13: the budgets existed but a turn
-  blocked in retry waits never reached the checks). At turn 14 the
+  blocked in retry waits never reached the checks). At turn 10 the
   loop demands a first complete, zipped deliverable (checkpoint); at
   turn 30 (or 2 h elapsed, or 150k requested tokens, or 62 attempts)
   it orders wrap-up -- stop exploring, write, zip, verify; at turn
@@ -131,6 +134,25 @@ Guardrails (from DESIGN.md stage B)
   the verifier could not read it. A bad deliverable earns up to
   MAX_DELIVERABLE_NUDGES extra nudges to rebuild it; after that the run
   ends with whatever is on disk rather than looping forever.
+* Behaviour layer (run #14: first clean completion -- 30 turns, zero
+  429s -- still scored 0 because the deliverable never existed; the
+  model re-ran ls/mkdir/read_task.md all run, ignored the checkpoint
+  and wrap-up orders, and hallucinated a finished package in its
+  summary). Trimming to a 4200-token prompt erases the model's memory
+  of its own actions, so the harness keeps that memory for it: a
+  compact progress state (actions done with repeat counts, files
+  written, deliverable status, stage) is injected right after the
+  instruction and updated in place every turn -- user-role, so the
+  trimmer never touches it. Exact repeats are called out in the tool
+  result from the 2nd occurrence, and repeat inspections (read_file /
+  mkdir from the 2nd, other ls/cat/grep-style calls from the 3rd, or
+  the 2nd once wrap-up starts) are not executed at all: the result
+  says the step is done and orders the next one. From the checkpoint
+  on, the deliverable is checked on disk every turn and, while it is
+  missing, a concrete write-it-now reminder rides every request
+  (updated in place, escalating) instead of firing once and being
+  trimmed away. Exploration is not hard-banned in wrap-up -- the
+  model may still need one spec value -- but repeat exploration is.
 * Every model call reports token usage through ``session.usage``.
 """
 
@@ -202,25 +224,26 @@ CUT_KEEP = 1_000
 # The second fix (4500 + 1536 = 6036) paced better but run #13 hit
 # the 200k/day cap at ~34 turns -- 34 x 6036 ~= 205k requested --
 # which says the daily cap is charged close to the requested size
-# (prompt + cap), not the smaller actual usage. So the pair is cut
-# again to 4200 + 1280 = 5480, and the token budget below counts
-# requested size: wrap-up at 150k lands around turn 27, hard stop at
-# 185k around turn 34, both before the daily wall instead of at it.
-# Pacing at 5480/8000 of a minute is ~41 s/turn, so a full run is
-# ~25 min of pacing plus tool time -- the 2.5 h hard clock is a
-# backstop now, not the plan. The cost is history room: fixed costs
-# (system ~600 + instruction ~2300 + tools ~280 estimated tokens)
-# leave only ~1000 tokens of tool history before trimming starts, so
-# old results are stubbed sooner and the model must re-pull specifics
-# with bash instead of relying on context. That trade is deliberate --
-# runs #12/#13 proved context the model cannot act on in time is
-# worth nothing. Output 1280 still covers reasoning (reasoning tokens
-# count as output; exploration turns averaged ~310 in run #10) plus a
-# short-argument code turn; a reply cut by the cap is continued with
-# a nudge. Going smaller (4000 + 1024 = 5024) was rejected: history
-# room drops to ~850 and a 1024 cap cuts more code turns into extra
-# turns, each costing a whole extra request against the 100/day cap.
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "1280"))
+# (prompt + cap), not the smaller actual usage. Run #14 then ran
+# 4200 + 1280 = 5480 exactly as designed -- 30 turns, 36 attempts,
+# zero 429s, charged ~196k -- and still scored 0: the 1280 cap
+# truncated 6 of 30 replies (finish_reason=length) and 5 tool calls
+# arrived as bad JSON, while the tight prompt made trimming erase
+# the model's memory of its own actions and it looped on
+# re-exploration. Rebalanced to 4200 + 1536 = 5736 for run #15:
+# +20% output room for reasoning + a code turn, prompt room kept
+# (3900 + 1792 was rejected -- history room falls under ~750 tokens
+# before the progress-state block, worsening the amnesia that caused
+# the looping; the state block below is the memory fix, not a bigger
+# prompt). Attempts stay ~34/day (196k / 5736), pacing ~45 s/turn,
+# token budget counts requested size: wrap-up at 150k lands around
+# attempt 26, hard stop at 185k around attempt 32, both before the
+# daily wall. Fixed costs (system ~600 + instruction ~2300 + tools
+# ~280 + progress state ~250 estimated tokens) leave ~770 tokens of
+# tool history before trimming starts -- old results stub sooner,
+# but the state block remembers what was done, so re-pulling is a
+# choice, not a reflex.
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "1536"))
 PROMPT_TOKEN_BUDGET = int(os.environ.get("PROMPT_TOKEN_BUDGET", "4200"))
 # A 413 means the estimate was wrong or fixed costs alone are too big:
 # trim harder, shrink the output cap and retry this many times before
@@ -256,7 +279,13 @@ GROQ_DAILY_TOKEN_WARN = 150_000
 # retry waits (proxy 4 attempts x up to 120 s, client 5 retries,
 # harness backoff to 300 s x 8) for tens of minutes at a time, so the
 # hard stop never fired and the 175 min step timeout killed the run.
-# Exploration without a checkpoint is worth 0, and a budget that
+# Run #14 fired checkpoint/wrap-up/hard exactly on schedule and the
+# model ignored all three, exploring until turn 28 -- a one-shot
+# order gets trimmed and forgotten, so from the checkpoint on the
+# deliverable is re-checked every turn and the order repeats (in
+# place, escalating) until the zip exists; checkpoint also moved
+# 14 -> 10 so ~24 attempts remain to recover. Exploration without a
+# checkpoint is worth 0, and a budget that
 # cannot interrupt a wait is not a budget, so: at CHECKPOINT_TURN a
 # first complete deliverable must be written and zipped; at WRAPUP_*
 # exploration stops and only writing/zipping/verifying remains; at
@@ -273,7 +302,7 @@ GROQ_DAILY_TOKEN_WARN = 150_000
 # call = <= 82, inside the proxy's 85 backstop and the 100/day cap.
 # Env-overridable for the final evaluation, where the sponsored
 # model is not rate-limited like Groq's free tier.
-CHECKPOINT_TURN = int(os.environ.get("PLE_CHECKPOINT_TURN", "14"))
+CHECKPOINT_TURN = int(os.environ.get("PLE_CHECKPOINT_TURN", "10"))
 WRAPUP_TURN = int(os.environ.get("PLE_WRAPUP_TURN", "30"))
 HARD_TURN = int(os.environ.get("PLE_HARD_TURN", "40"))
 WRAPUP_ELAPSED_SEC = float(os.environ.get("PLE_WRAPUP_ELAPSED_SEC", "7200"))
@@ -471,16 +500,20 @@ def _checkpoint_message(path: str, status: str, turns: int) -> str:
             "and re-verify it, so the on-disk version is always complete "
             "and gradable if the run is cut off."
         )
+    out_dir = os.path.dirname(path) or "."
     return (
         f"Budget checkpoint ({turns} turns used, deliverable at {path} "
         f"is {status}): stop exploring and write a FIRST COMPLETE "
         "version of every deliverable now, using the best values you "
-        "have so far -- approximate is fine, missing is not. Create the "
-        "zip from the individual files (list them explicitly; never zip "
-        "the folder containing the zip itself) and verify it with "
-        "`unzip -l` or zipfile. Only then continue improving: update "
-        "the files in place and rebuild the zip after each change, so "
-        "a complete gradable deliverable is always on disk."
+        f"have so far -- approximate is fine, missing is not. Write the "
+        f"files into {out_dir}/ and zip exactly those files into "
+        f"{path} (list them explicitly; never zip the folder containing "
+        "the zip itself; a script in /tmp or files elsewhere do not "
+        f"count -- only {path} is graded). Verify with `unzip -l`. "
+        "Only then continue improving: update the files in place and "
+        "rebuild the zip after each change, so a complete gradable "
+        "deliverable is always on disk. This order repeats every turn "
+        "until the zip exists."
     )
 
 
@@ -490,13 +523,247 @@ def _wrapup_message(path: str, status: str, turns: int) -> str:
         f"WRAP-UP ({turns} turns used, deliverable at {path} is "
         f"{status}): the turn/time/token budget is nearly spent. Stop "
         "exploring -- no new files to read, no new calculations beyond "
-        "what the deliverable still needs. In your remaining turns: "
+        "what the deliverable still needs; repeat inspections are now "
+        "blocked. In your remaining turns: "
         "(1) write every deliverable file with its final content, "
         "(2) create the zip from the individual files listed "
         "explicitly, (3) verify it (`unzip -l` / zipfile namelist) "
         "and check the contents against the task, (4) reply with your "
         "summary and no tool call. A complete deliverable with "
         "approximate values grades; unfinished exploration scores 0."
+    )
+
+
+
+# --- Behaviour layer: externalised progress state + anti-repeat ---
+# Run #14 looped because trimming a 4200-token prompt erases the
+# model's memory of its own actions: ls -R x4, ls templates x5,
+# mkdir output x5, task.md read twice despite orders, checkpoint and
+# wrap-up ignored, generation script only at turn 28 and its output
+# never zipped. The harness therefore keeps the memory itself. The
+# state block rides right after the instruction as a user-role
+# message updated in place every turn: the trimmer only cuts tool /
+# assistant history, so the block is never trimmed, and at ~250
+# estimated tokens it replaces far more history than it costs.
+_INSPECTION_BASH = re.compile(
+    r"^\s*(ls|cat|head|tail|grep|find|stat|file|pdfinfo|wc|du|tree)\b"
+)
+_MKDIR_BASH = re.compile(r"^\s*mkdir\b")
+_PIPE_TAIL = re.compile(r"\s*\|\s*(head|tail)\b[^|]*$")
+
+
+def _call_args(call: dict[str, Any]) -> dict[str, Any]:
+    try:
+        args = json.loads(call.get("arguments") or "{}")
+    except ValueError:
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
+def _normalize_bash(command: str) -> str:
+    """Canonical form for repeat detection.
+
+    Run #14 repeated `ls -R <dir>` with and without `| head -n 200`;
+    those are the same step. Collapse whitespace and drop a trailing
+    head/tail pipe so cosmetic variants still count as repeats.
+    """
+    text = " ".join(str(command).split()).rstrip(";")
+    return _PIPE_TAIL.sub("", text).rstrip(";").strip()
+
+
+def _shorten(text: str, limit: int = 90) -> str:
+    """Compact label: long absolute paths collapse to .../basename."""
+    text = re.sub(r"/[^\s'\"]*/", ".../", str(text))
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _call_label(call: dict[str, Any]) -> str:
+    name = call.get("name", "?")
+    args = _call_args(call)
+    if name == "bash":
+        return _shorten(f"bash {_normalize_bash(str(args.get('command', '')))}")
+    if name in ("read_file", "write_file"):
+        return _shorten(f"{name} {args.get('path', '')}")
+    return _shorten(name)
+
+
+def _is_inspection(call: dict[str, Any]) -> bool:
+    """Read-only exploration: safe to block when repeated."""
+    if call.get("name") == "read_file":
+        return True
+    if call.get("name") == "bash":
+        command = str(_call_args(call).get("command", ""))
+        return bool(_INSPECTION_BASH.match(command) or _MKDIR_BASH.match(command))
+    return False
+
+
+def _call_key(call: dict[str, Any], generation: int) -> tuple:
+    """Identity of a tool call for repeat detection.
+
+    Inspection keys ignore the write generation -- `ls templates`
+    is the same step no matter what was written since. Action keys
+    (scripts, generators) include it, so re-running a generator
+    after editing it with write_file counts as progress, while
+    re-running it unchanged counts as a repeat. write_file keys on
+    path + content hash: rewriting identical content is a repeat,
+    new content is progress.
+    """
+    name = call.get("name", "")
+    args = _call_args(call)
+    if name == "bash":
+        command = _normalize_bash(str(args.get("command", "")))
+        if _is_inspection(call):
+            return ("bash", command)
+        return ("bash", generation, command)
+    if name == "read_file":
+        return ("read_file", str(args.get("path", "")))
+    if name == "write_file":
+        content = str(args.get("content", ""))
+        return ("write_file", str(args.get("path", "")), hash(content), len(content))
+    return (name, json.dumps(args, sort_keys=True)[:200])
+
+
+class ProgressState:
+    """What the model has done, kept outside the trimmed history."""
+
+    def __init__(self, deliverable_path: str) -> None:
+        self.deliverable_path = deliverable_path
+        self.deliverable_status = "not checked yet"
+        self.stage = "explore"
+        self.generation = 0  # bumped by every write_file
+        # key -> [label, count, last turn, result snippet]
+        self.actions: dict[tuple, list[Any]] = {}
+        self.files_written: list[str] = []
+
+    def seen(self, key: tuple) -> list[Any] | None:
+        return self.actions.get(key)
+
+    def record(
+        self, key: tuple, label: str, turn: int, content: str, call: dict
+    ) -> None:
+        snippet = " ".join(str(content).split())[:240]
+        entry = self.actions.get(key)
+        if entry is None:
+            self.actions[key] = [label, 1, turn, snippet]
+        else:
+            entry[1] += 1
+            entry[2] = turn
+            entry[3] = snippet
+        if call.get("name") == "write_file":
+            self.generation += 1
+            path = str(_call_args(call).get("path", ""))
+            if path and path not in self.files_written:
+                self.files_written.append(path)
+
+    def render(self, turns: int) -> str:
+        out_dir = os.path.dirname(self.deliverable_path) or "."
+        done = "; ".join(
+            f"{label}" + (f" x{count}" if count > 1 else "")
+            for label, count, _turn, _snip in list(self.actions.values())[-14:]
+        ) or "nothing yet"
+        files = ", ".join(
+            _shorten(p, 60) for p in self.files_written[-8:]
+        ) or "none"
+        if self.deliverable_status in ("ok", "ok_basic"):
+            nxt = (
+                "Deliverable exists: keep improving the files in "
+                f"{out_dir}/ and re-zip + verify after every change."
+            )
+        else:
+            nxt = (
+                f"Next: write the deliverable files into {out_dir}/, "
+                f"zip exactly those files into {self.deliverable_path}, "
+                "verify with `unzip -l`. Files elsewhere do not count."
+            )
+        return (
+            "[harness progress state -- authoritative; older context "
+            "is trimmed, this block is not]\n"
+            f"Turns done: {turns}. Stage: {self.stage}. Deliverable "
+            f"{self.deliverable_path}: {self.deliverable_status} "
+            "(only this zip is graded; reply text is not).\n"
+            f"Already done -- do NOT repeat: {done}.\n"
+            f"Files written: {files}.\n{nxt}"
+        )
+
+
+def _repeat_verdict(
+    call: dict[str, Any], entry: list[Any] | None, stage: str
+) -> str | None:
+    """None = run silently, "warn" = run + call it out, "block" = refuse.
+
+    Thresholds (run #14 repeats): read_file and mkdir are blocked
+    from the 2nd occurrence -- the spec is already in the prompt and
+    the folder already exists, so a repeat can only waste an attempt.
+    Other inspections warn at the 2nd and block from the 3rd (the 2nd
+    once wrap-up starts: exploration time is over). Actions always
+    run -- re-running a generator may be progress -- but are called
+    out from the 2nd. Verifying the zip itself is never blocked.
+    """
+    if entry is None:
+        return None
+    occurrence = entry[1] + 1
+    name = call.get("name", "")
+    command = (
+        str(_call_args(call).get("command", "")) if name == "bash" else ""
+    )
+    if "submission.zip" in command or "unzip" in command or "zipfile" in command:
+        return "warn" if occurrence >= 2 else None
+    if name == "read_file" or _MKDIR_BASH.match(command):
+        return "block"
+    if _is_inspection(call):
+        if occurrence >= 3 or (stage in ("wrapup", "hard") and occurrence >= 2):
+            return "block"
+        return "warn"
+    return "warn" if occurrence >= 2 else None
+
+
+def _repeat_warning(entry: list[Any], deliverable_path: str) -> str:
+    return (
+        f"\n[harness: REPEAT x{entry[1] + 1} -- you already ran this "
+        f"exact call at turn {entry[2]}; result then: {entry[3]}. "
+        "Do not repeat done steps (see the progress state); move on "
+        f"to writing the deliverable at {deliverable_path}.]"
+    )
+
+
+def _repeat_blocked(
+    entry: list[Any], deliverable_path: str, stage: str
+) -> str:
+    out_dir = os.path.dirname(deliverable_path) or "."
+    return (
+        f"[harness: BLOCKED repeat x{entry[1] + 1} -- not executed. "
+        f"You already ran this at turn {entry[2]} and got: {entry[3]}. "
+        "Repeating exploration burns your scarce daily attempts and "
+        f"stage is {stage}. Your next call must produce deliverable "
+        f"content: write files into {out_dir}/ and zip them into "
+        f"{deliverable_path}, or inspect something genuinely new.]"
+    )
+
+
+def _deliverable_reminder(
+    path: str, status: str, turns: int, stage: str, repeats: int
+) -> str:
+    """Repeated checkpoint/wrap-up order while the zip is missing.
+
+    Run #14 got this order once at checkpoint and once at wrap-up;
+    both were trimmed/forgotten and exploration continued. Now it
+    rides every request from the checkpoint on (one message updated
+    in place, escalating count) until the deliverable exists.
+    """
+    out_dir = os.path.dirname(path) or "."
+    return (
+        f"{stage.upper()} REMINDER #{repeats} ({turns} turns used): "
+        f"deliverable {path} is still {status} -- nothing is graded "
+        "until this zip exists, and attempts are nearly spent. Do "
+        "exactly this now, no exploration first: (1) write every "
+        f"deliverable file with the best values you have into "
+        f"{out_dir}/ (approximate beats missing); (2) zip exactly "
+        f"those files into {path} -- list them explicitly, never zip "
+        "the folder containing the zip, use python3 zipfile if `zip` "
+        f"is absent; (3) verify with `unzip -l {path}`. A script in "
+        "/tmp, files in another folder, and claims in your reply do "
+        f"not count -- only {path} is graded."
     )
 
 
@@ -514,9 +781,11 @@ SYSTEM = (
     "context; pull a specific section with grep/sed if you must. Plan "
     "before you explore: decide what the deliverables are and what inputs "
     "each needs, then batch independent inspections into ONE bash command "
-    "that prints compact summaries instead of one call per file. Never "
-    "read the same file twice; if context was trimmed, re-pull only the "
-    "specific lines you need. "
+    "that prints compact summaries instead of one call per file. A "
+    "harness progress-state block after the instruction lists what you "
+    "have already done -- trust it over your memory, never repeat a "
+    "done step (repeat inspections are blocked, not executed), and if "
+    "context was trimmed re-pull only the specific lines you need. "
     "read_file only returns text: for spreadsheets, drawings, PDFs and other "
     "binary files use bash with Python instead (openpyxl for .xlsx, ezdxf "
     "for .dxf) and print a compact summary -- tool output is clipped and "
@@ -530,7 +799,7 @@ SYSTEM = (
     "script that generates the content). "
     "Do all arithmetic by running code, never in your head. Turns are "
     "scarce and rate-limited: write a first complete version of each "
-    "deliverable early (by turn 14 at the latest) exactly where and in "
+    "deliverable early (by turn 10 at the latest) exactly where and in "
     "the format the task asks for, zip and verify it, then improve in "
     "place and re-zip after every change, so a complete gradable "
     "deliverable is always on disk. "
@@ -990,9 +1259,9 @@ def _estimate_tokens(messages: list[dict[str, Any]]) -> int:
 
 
 TRIM_NOTE = (
-    "\n[... trimmed to save context; the file is still on disk -- "
-    "re-read only the specific part you need with bash (sed/head/grep), "
-    "do not re-read the whole file]"
+    "\n[... trimmed to save context; the file is still on disk and "
+    "the progress state lists what is done -- do not repeat done "
+    "steps, re-pull only specific lines with bash (sed/head/grep)]"
 )
 TRIM_STUB = (
     "[old tool result trimmed to save context; re-run the tool or read "
@@ -1190,6 +1459,17 @@ async def solve(session: ple_bridge.Session) -> str:
         {"role": "system", "content": SYSTEM.format(workdir=session.workdir)},
         {"role": "user", "content": session.instruction},
     ]
+    # Externalised progress state (run #14): right after the
+    # instruction, updated in place every turn. User-role, so the
+    # trimmer (tool/assistant history only) never touches it.
+    progress = ProgressState(deliverable_path)
+    state_message: dict[str, Any] = {
+        "role": "user",
+        "content": progress.render(0),
+    }
+    messages.append(state_message)
+    reminder_message: dict[str, Any] | None = None
+    reminder_repeats = 0
     nudges, head = 0, ""
     guard_nudges = 0
     tool_calls_made = 0
@@ -1267,33 +1547,17 @@ async def solve(session: ple_bridge.Session) -> str:
         # model turn) so the message can name the real state.
         elapsed = time.monotonic() - started
         stage = _budget_stage(turns, elapsed, charged_tokens, attempts)
-        if stage is not None and stage not in stage_fired and not wrap_up:
-            stage_fired.add(stage)
-            status = await _check_deliverable(session, deliverable_path)
-            await session.log(
-                f"budget stage {stage}: turns={turns} attempts={attempts} "
-                f"elapsed={elapsed:.0f}s charged_tokens={charged_tokens} "
-                f"deliverable={status}"
-            )
-            if stage == "checkpoint":
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": _checkpoint_message(
-                            deliverable_path, status, turns
-                        ),
-                    }
+        progress.stage = stage or "explore"
+        if stage is not None and not wrap_up:
+            if stage == "hard" and stage not in stage_fired:
+                stage_fired.add(stage)
+                status = await _check_deliverable(session, deliverable_path)
+                progress.deliverable_status = status
+                await session.log(
+                    f"budget stage {stage}: turns={turns} attempts={attempts} "
+                    f"elapsed={elapsed:.0f}s charged_tokens={charged_tokens} "
+                    f"deliverable={status}"
                 )
-            elif stage == "wrapup":
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": _wrapup_message(
-                            deliverable_path, status, turns
-                        ),
-                    }
-                )
-            else:  # hard: tools off, summary only, whatever is on disk
                 hard_stop = True
                 messages.append(
                     {
@@ -1306,6 +1570,62 @@ async def solve(session: ple_bridge.Session) -> str:
                         ),
                     }
                 )
+            elif stage in ("checkpoint", "wrapup"):
+                # Checked on disk EVERY turn from the checkpoint on
+                # (one exec, no model turn): run #14 heard the order
+                # once, it was trimmed, and exploration continued to
+                # turn 28. While the zip is missing the order repeats
+                # every request, updated in place at the tail.
+                status = await _check_deliverable(session, deliverable_path)
+                progress.deliverable_status = status
+                if stage not in stage_fired:
+                    stage_fired.add(stage)
+                    await session.log(
+                        f"budget stage {stage}: turns={turns} "
+                        f"attempts={attempts} elapsed={elapsed:.0f}s "
+                        f"charged_tokens={charged_tokens} "
+                        f"deliverable={status}"
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                _checkpoint_message(
+                                    deliverable_path, status, turns
+                                )
+                                if stage == "checkpoint"
+                                else _wrapup_message(
+                                    deliverable_path, status, turns
+                                )
+                            ),
+                        }
+                    )
+                elif status not in ("ok", "ok_basic", "uncheckable"):
+                    reminder_repeats += 1
+                    text = _deliverable_reminder(
+                        deliverable_path, status, turns, stage,
+                        reminder_repeats,
+                    )
+                    if reminder_message is not None and any(
+                        m is reminder_message for m in messages
+                    ):
+                        messages.remove(reminder_message)
+                        reminder_message["content"] = text
+                    else:
+                        reminder_message = {"role": "user", "content": text}
+                    messages.append(reminder_message)
+                    await session.log(
+                        f"deliverable reminder #{reminder_repeats}: "
+                        f"stage={stage} deliverable={status}"
+                    )
+                elif reminder_message is not None and any(
+                    m is reminder_message for m in messages
+                ):
+                    messages.remove(reminder_message)
+                    reminder_message = None
+                    await session.log(
+                        f"deliverable present ({status}); reminders stop"
+                    )
         # Deadline gate: inside the summary reserve, no new tool turn
         # may start -- convert to the hard-stop summary call. This is
         # what run #13 lacked: its clock checks sat between turns
@@ -1327,6 +1647,7 @@ async def solve(session: ple_bridge.Session) -> str:
                 }
             )
         final_wrap = wrap_up or hard_stop
+        state_message["content"] = progress.render(turns)
         # Keep the prompt under budget: Groq rejects a single request
         # whose prompt + max_completion_tokens exceeds 8,000 with 413
         # (run #10), and waiting never fixes that. Only old tool results
@@ -1586,6 +1907,7 @@ async def solve(session: ple_bridge.Session) -> str:
                 # rebuild it first. An uncheckable result fails open --
                 # the guard must never brick a good run.
                 status = await _check_deliverable(session, deliverable_path)
+                progress.deliverable_status = status
                 if status in ("ok", "ok_basic", "uncheckable"):
                     return session.final_message
                 if guard_nudges >= MAX_DELIVERABLE_NUDGES:
@@ -1625,7 +1947,34 @@ async def solve(session: ple_bridge.Session) -> str:
             await session.log(
                 f"{call['name']} {str(call.get('arguments', ''))[:200]}"
             )
-            content = await run_tool(session, call)
+            # Anti-repeat (run #14): exact repeats are called out
+            # from the 2nd occurrence; repeat inspections are not
+            # executed at all -- the observation says the step is
+            # done and orders deliverable work instead.
+            key = _call_key(call, progress.generation)
+            entry = progress.seen(key)
+            verdict = _repeat_verdict(call, entry, progress.stage)
+            if verdict == "block" and entry is not None:
+                content = _repeat_blocked(
+                    entry, deliverable_path, progress.stage
+                )
+                entry[1] += 1
+                entry[2] = turns
+                await session.log(
+                    f"repeat blocked: {_call_label(call)} x{entry[1]}"
+                )
+            else:
+                prior = list(entry) if entry is not None else None
+                content = await run_tool(session, call)
+                progress.record(
+                    key, _call_label(call), turns, content, call
+                )
+                if verdict == "warn" and prior is not None:
+                    content += _repeat_warning(prior, deliverable_path)
+                    await session.log(
+                        f"repeat warned: {_call_label(call)} "
+                        f"x{prior[1] + 1}"
+                    )
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": content}
             )

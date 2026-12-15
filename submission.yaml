@@ -31,7 +31,11 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # and was killed with no deliverable on disk. The second fix
 # (4500 + 1536 = 6036) still hit the 200k/day cap at ~34 turns in
 # run #13 (34 x 6036 ~= 205k requested), so the daily cap is charged
-# close to the requested size. Now 4200 + 1280 = 5480, with pacing
+# close to the requested size. Run #14 ran 4200 + 1280 = 5480
+# cleanly (36 attempts, zero 429s) but the 1280 cap truncated 6/30
+# replies; rebalanced to 4200 + 1536 = 5736 (prompt room kept --
+# cutting it worsens the context-trimming amnesia behind run #14's
+# repeat-exploration loop; attempts stay ~34/day), with pacing
 # against the minute window and the harness token budget counting
 # requested size so wrap-up fires before the daily wall. (History:
 # 32000 -> 4096 after run #6, where a 32000-token reply at ~4 tok/s
@@ -40,5 +44,5 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # capping costs turns, not work.) The harness defaults match; these
 # env values are what the evaluator applies.
 env:
-  MAX_OUTPUT_TOKENS: "1280"
+  MAX_OUTPUT_TOKENS: "1536"
   PROMPT_TOKEN_BUDGET: "4200"
