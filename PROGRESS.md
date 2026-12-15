@@ -463,3 +463,18 @@ PASS in 0.58s
   - **输出上限再平衡**：1280 → **1536**（+20% 推理+代码轮空间），prompt 预算保持 **4200**，合计 5480 → **5736**，attempts 仍约 34/天（196k/5736），pacing 约 45 秒/轮，收尾 150k ≈ 第 26 次 attempt、硬停 185k ≈ 第 32 次，都在日墙之前。否决 3900+1792：历史空间跌破约 750 token（还没算状态块），加重正是打转根源的失忆；记忆问题由状态块治，不靠加大 prompt。submission.yaml env 同步（只动 env + 注释，model_api 没动），smoke 断言同步。
 - **验证**：test_harness_guards.py **48/48**（新增 4：状态块注入/更新/不可裁、重复探索警告→拦截、拦截阈值与 key 归一化、checkpoint 提醒重复注入直到交付出现；更新 3：请求体积、system 纪律、pacing 间隔）；smoke 6/6（env 断言 1536/4200、合计 ≤5800）；test_groq_proxy.py 11 过（2 skip，同前沙箱原因）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
 - 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。上传和 dev-run #15 等主代理确认（动额度前复核 Groq Limits 页）。
+
+## Step 17 — dev-run #15 结果与截断层修复（2026-12-15）
+
+- **dev-run #15（run 49505186576，2026-12-15 17:11 CST 触发，约 25 分钟）status ok（1111s）**：24 轮、25 次 attempt、**零 429**、charged 约 145k。行为层修复生效：防重复守卫正确触发（ls templates 第 3 次起拦截、mkdir 第 2 次起拦截），交付提醒连发 13 次。**分数仍 0.000**，一个文件都没写。
+- **新病理：输出截断吃掉工具调用。** 第 12 轮起绝大多数轮次撞满 1536 输出上限且**没有工具调用**（第 12/13/14/17/18/19/21/22/23/24 轮全是 +1536 out、无 bash/write）。两个叠加原因：① harness 一直发 `reasoning_effort="high"`（旧默认），gpt-oss 的推理 token 计入 max_completion_tokens，1536 上限先被推理吃光；② checkpoint 提醒「write every file now」让模型想一口气产出整个交付物，每次都在发出工具调用前被截断。旧的截断处理还回一句「continue where it stopped」，等于邀请它把同一段巨型回复再憋一遍。对照 #14 第 28 轮至少写出了生成脚本——这次提醒更强，模型反而更想憋大招，最终放弃（"Nothing delivered yet"）。
+- **prompt 体积**：状态块 + 提醒 + checkpoint 指令把 prompt 估算顶到约 4632（预算 4200），单请求约 6168，charged 145k/25 次。裁剪器动不了固定成本，历史空间被挤没。当天额度还剩约 55k token，不够再跑一轮，#16 等明天额度刷新。
+- **修复（本地提交，待传；不触发运行）**：
+  - **推理量控制**：`_reasoning_effort()` 显式解析——gpt-oss 默认 **low**，`REASONING_EFFORT` env 可调（submission.yaml env 同步设 `"low"`，只动 env + 注释，model_api 没动），`off`/`none` 才省略字段。选 low 不选 medium：1536 上限下 medium 在难题上仍可能推理过千 token 才发工具调用，只是把 #15 的失败缩小；low 把推理压到几百 token，工具调用早早落地。质量代价有界：算术在代码里跑不在脑子里算，每轮决策只是一个小步。**必须显式发**：查了 upstream `docs/models.md`——最终评测网关对省略推理等级的请求默认顶到模型最高（gpt-oss 是 high），省略等于在决赛把 #15 病理原样恢复；low/medium/high 是 gpt-oss 原生等级，google-cloud/gpt-oss-120b 合法。以后若为决赛调高输出上限，effort 跟着一起调。代理不用改：它只改写 model 名、其余字段透传。
+  - **截断检测 + 纠正**：`finish_reason=length` 且无工具调用（非收尾总结轮）时，截断文本整段丢弃（不进历史、不进 final_message，kit 文档也要求模型不见残缺轮次），注入纠正观察：「回复被截断、工具调用没发出来、什么都没跑；下一轮只发一个工具调用、推理压短、文件分小块 append 写、一次一个文件」。连续截断升级措辞（第 2 次块上限 500 字符，第 3 次起只许纯工具调用 ≤400 字符）。不计入 MAX_NUDGES——由预算时钟（轮次/token/attempt 硬停）兜底，每次纠正都是一次真回收机会。观察复用 recovery 槽位原地升级，工具调用一落地即从 prompt 撤下。
+  - **write_file append**：工具新增可选 `append` 参数，harness 层实现（bridge 无 append 原语：先 exec 探存在、读旧内容拼接再写，不花模型轮次；二进制目标拒绝，防 decode 腐蚀）。分块写从「part 文件 + cat」变成模型最顺手的 append 续写。
+  - **提醒文案改小步走**：checkpoint / wrap-up / 每轮提醒 / 交付 guard nudge 全部改成具体小步——本轮一个 write_file 写第一个文件的前 ~800 字符、append 续写、一个文件一轮、最后打包验证；明确禁止「一轮写完所有文件，它会在工具调用落地前被截断」。
+  - **system prompt 工具优先**：硬规矩——每轮工具调用先行、解释压到一两句，长推理/解释在调用前会撞上限让调用永不落地（点名 #15 因此 0 分）；写文件永远分块 append。
+  - **prompt 固定成本封顶**：状态块动作清单 14 → 10 条、标签截 70 字符、文件清单 8 → 6、交付路径只出现一次；提醒开始骑乘后一次性 checkpoint/wrap-up 指令从历史撤下（两者同在是裁剪器动不了的固定成本）；纠正观察在工具调用落地后撤下；截断文本不再进历史。合成晚期状态估算：固定成本约 3820 token（system 约 726 + instruction 约 2300 + tools 约 302 + 状态块约 250 + 提醒约 220），4200 预算内还剩约 380 给历史；charged/请求回到 ≤5736（#15 晚期约 6168），attempts 恢复约 34/天。估算器本身偏保守约两成（#15 实测 prompt 约 3797 vs 估算 4632），charged 按估算计等于提前触发收尾——安全方向，不动。
+- **验证**：test_harness_guards.py **52/52**（新增 4：截断纠正非续写 + 残文不进历史 + 纠正观察落地即撤、连续截断 4 次升级且不结束运行、reasoning_effort gpt-oss 默认 low / env medium / off 省略字段（假上游断言请求体）、write_file append 新建/续写/覆盖/二进制拒绝；更新 3：system 纪律、提醒小步文案 + checkpoint 指令撤下、guard nudge 文案）；smoke **6/6**（env 断言加 REASONING_EFFORT=low）；test_groq_proxy.py **11 过**（2 skip，同前沙箱原因）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
+- 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。上传和 dev-run #16 等明天额度刷新后主代理确认。

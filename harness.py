@@ -153,6 +153,26 @@ Guardrails (from DESIGN.md stage B)
   (updated in place, escalating) instead of firing once and being
   trimmed away. Exploration is not hard-banned in wrap-up -- the
   model may still need one spec value -- but repeat exploration is.
+* Truncation layer (run #15: behaviour layer worked -- repeats
+  blocked, 13 reminders fired -- still 0, because from the
+  checkpoint on almost every reply hit the 1536 output cap with
+  NO tool call: reasoning_effort was "high", reasoning tokens
+  count against the cap for gpt-oss, and the model trying to
+  produce the whole deliverable in one reply was cut off before
+  the call was emitted; the old "continue where it stopped" nudge
+  invited the same giant reply again). Fixes: reasoning_effort
+  is explicit and "low" for gpt-oss (omitting it would let the
+  evaluation gateway default it back to "high" -- upstream
+  docs/models.md; REASONING_EFFORT overrides); a reply truncated
+  before its tool call is discarded whole and answered with an
+  escalating small-step correction, never a continuation nudge;
+  write_file grows files by append=true chunks; checkpoint /
+  reminder orders say one file per turn, never all files in one
+  reply; the system prompt makes tool-call-first a hard rule.
+  Fixed prompt costs are capped (state block, reminder, one-shot
+  stage order removed once the reminder rides, correction
+  observations removed once a tool call lands) after run #15's
+  prompt estimate reached ~4632 against the 4200 budget.
 * Every model call reports token usage through ``session.usage``.
 """
 
@@ -267,6 +287,44 @@ BAD_TOOL_JSON = re.compile(
     r"|invalid JSON[^.]{0,60}tool call",
     re.I,
 )
+def _reasoning_effort() -> str | None:
+    """Reasoning level to send explicitly, or None to omit the field.
+
+    Run #15 is why this exists: the harness sent reasoning_effort=
+    "high" (the old default below) with a 1536-token output cap, and
+    from the checkpoint on almost every reply burned the whole cap
+    on reasoning and was truncated before any tool call was emitted
+    -- 10 tool-less truncated turns, no file ever written, score 0.
+    Reasoning tokens count against max_completion_tokens for
+    gpt-oss, so at this cap the effort level IS the truncation
+    budget. "low" keeps reasoning to a few hundred tokens and the
+    tool call lands early in the reply; "medium" only shrinks the
+    same failure (a hard step can still reason past ~1k tokens
+    before calling). Quality cost is bounded: arithmetic runs in
+    code, not in the model's head, and each turn's decision is one
+    small next step -- what scored 0 was never reaching the tools.
+    The value must be sent EXPLICITLY for gpt-oss: upstream
+    docs/models.md says the evaluation gateway defaults an omitted
+    reasoning level to the model's highest ("high" for gpt-oss),
+    so omitting the field would silently restore the #15 failure
+    in the final evaluation; low/medium/high are gpt-oss-native
+    levels, legal on google-cloud/gpt-oss-120b. REASONING_EFFORT
+    overrides (submission.yaml sets "low" so the choice is visible
+    where the evaluator reads it; raise it there if the output cap
+    is ever raised for the final). "off"/"none" omits the field --
+    only for endpoints that reject it, never for gpt-oss.
+    """
+    env = os.environ.get("REASONING_EFFORT", "").strip().lower()
+    if env:
+        return None if env in ("off", "none") else env
+    model = MODEL.lower()
+    if "gpt-oss" in model:
+        return "low"
+    if any(m in model for m in ("claude", "glm", "gpt-6", "deepseek-v4")):
+        return "max"
+    return "high"
+
+
 # Warn when the run's token total reaches this many tokens: the Groq free
 # tier caps at 200,000 tokens/day per model, and a run that crosses it
 # mid-task gets 429s until the cap resets at midnight UTC.
@@ -459,6 +517,51 @@ def _bad_tool_json_observation(attempt: int, wrap_up: bool) -> str:
     )
 
 
+def _truncation_observation(count: int, output_cap: int) -> str:
+    """Observation after a reply truncated before its tool call (#15).
+
+    The old handling nudged "continue where it stopped", which
+    invited the model to keep producing the same giant reply: run
+    #15 truncated 10 turns that way and wrote nothing. The
+    truncated text is discarded (the kit docs say the same: never
+    let the model see an incomplete turn), and the correction is
+    the opposite of continuing -- tool call only, short reasoning,
+    files in small append chunks, one file per turn. Escalates
+    with consecutive truncations, like the bad-JSON recovery.
+    """
+    if count >= 3:
+        return (
+            f"Truncated again ({count} in a row): your reply hit the "
+            f"{output_cap}-token cap before any tool call, so nothing "
+            "ran. This is the failure that scores 0. Next reply must "
+            "be ONLY one tool call, no prose at all: write_file with "
+            "at most ~400 characters of content (append=true to "
+            "continue a file). Decide in one breath and call."
+        )
+    if count == 2:
+        return (
+            f"Your reply was truncated at the {output_cap}-token cap "
+            "again, before any tool call was emitted; nothing ran "
+            "and the text was discarded. Do not compose a whole file "
+            "or the whole deliverable in one reply -- it will be cut "
+            "off every time. Next reply: exactly ONE tool call, "
+            "almost no prose, reasoning kept to a few lines. Write "
+            "one chunk of at most ~500 characters with write_file "
+            "(append=true for later chunks), one file per turn."
+        )
+    return (
+        f"Your last reply hit the {output_cap}-token output cap and "
+        "was truncated before any tool call was emitted -- nothing "
+        "ran, nothing was written, and the truncated text was "
+        "discarded. Do not try to produce a whole file or the whole "
+        "deliverable in one reply. Next reply: emit exactly ONE "
+        "tool call and almost no prose, with reasoning kept short. "
+        "Write files in small chunks -- one write_file call with at "
+        "most ~800 characters of content, then write_file with "
+        "append=true for the next chunk, one file per turn."
+    )
+
+
 def _budget_stage(
     turns: int, elapsed_sec: float, charged_tokens: int, attempts: int = 0
 ) -> str | None:
@@ -491,46 +594,52 @@ def _budget_stage(
 
 
 def _checkpoint_message(path: str, status: str, turns: int) -> str:
-    """Early-checkpoint order (run #12: 47 turns, nothing on disk)."""
+    """Early-checkpoint order (run #12: 47 turns, nothing on disk).
+
+    Small steps, explicitly: run #15 heard "write every file now"
+    and tried to produce the whole deliverable in single replies,
+    each truncated by the output cap before its tool call landed.
+    One file per turn, small append chunks, is the only shape that
+    survives the cap.
+    """
     if status in ("ok", "ok_basic"):
         return (
-            f"Budget checkpoint ({turns} turns used): a valid deliverable "
-            f"already exists at {path} -- good. Keep it that way: after "
-            "every improvement, rebuild the zip from the updated files "
-            "and re-verify it, so the on-disk version is always complete "
+            f"Budget checkpoint ({turns} turns used): a valid "
+            f"deliverable already exists at {path} -- good. Keep it "
+            "that way: after every improvement, rebuild the zip and "
+            "re-verify it, so the on-disk version is always complete "
             "and gradable if the run is cut off."
         )
     out_dir = os.path.dirname(path) or "."
     return (
-        f"Budget checkpoint ({turns} turns used, deliverable at {path} "
-        f"is {status}): stop exploring and write a FIRST COMPLETE "
-        "version of every deliverable now, using the best values you "
-        f"have so far -- approximate is fine, missing is not. Write the "
-        f"files into {out_dir}/ and zip exactly those files into "
-        f"{path} (list them explicitly; never zip the folder containing "
-        "the zip itself; a script in /tmp or files elsewhere do not "
-        f"count -- only {path} is graded). Verify with `unzip -l`. "
-        "Only then continue improving: update the files in place and "
-        "rebuild the zip after each change, so a complete gradable "
-        "deliverable is always on disk. This order repeats every turn "
-        "until the zip exists."
+        f"Budget checkpoint ({turns} turns used, deliverable "
+        f"{path} is {status}): stop exploring and write a FIRST "
+        "COMPLETE version now, in small steps -- one file per turn, "
+        "each write_file chunk at most ~800 characters, continued "
+        "with append=true; never one giant reply (it is truncated "
+        f"before the tool call lands). Files go in {out_dir}/, then "
+        f"zip exactly those files into {path} (list them; never zip "
+        "the folder containing the zip; /tmp scripts do not count "
+        f"-- only {path} is graded) and verify with `unzip -l`. "
+        "Approximate beats missing. Then improve in place, "
+        "re-zipping after each change. This order repeats every "
+        "turn until the zip exists."
     )
 
 
 def _wrapup_message(path: str, status: str, turns: int) -> str:
     """Wrap-up order: exploration is over, only delivery remains."""
     return (
-        f"WRAP-UP ({turns} turns used, deliverable at {path} is "
-        f"{status}): the turn/time/token budget is nearly spent. Stop "
-        "exploring -- no new files to read, no new calculations beyond "
-        "what the deliverable still needs; repeat inspections are now "
-        "blocked. In your remaining turns: "
-        "(1) write every deliverable file with its final content, "
-        "(2) create the zip from the individual files listed "
-        "explicitly, (3) verify it (`unzip -l` / zipfile namelist) "
-        "and check the contents against the task, (4) reply with your "
-        "summary and no tool call. A complete deliverable with "
-        "approximate values grades; unfinished exploration scores 0."
+        f"WRAP-UP ({turns} turns used, deliverable {path} is "
+        f"{status}): budget nearly spent. Stop exploring; repeat "
+        "inspections are blocked. Remaining turns, small steps "
+        "only: (1) finish each deliverable file in write_file "
+        "chunks of at most ~800 characters (append=true), one file "
+        "per turn -- never all files in one reply, it truncates; "
+        "(2) zip the individual files listed explicitly; "
+        "(3) verify (`unzip -l`) against the task; (4) summary, "
+        "no tool call. Approximate and complete grades; unfinished "
+        "exploration scores 0."
     )
 
 
@@ -657,31 +766,36 @@ class ProgressState:
                 self.files_written.append(path)
 
     def render(self, turns: int) -> str:
+        # Capped hard (run #15: state + reminder + checkpoint order
+        # pushed the prompt estimate to ~4632 against a 4200
+        # budget, and the trimmer cannot cut fixed costs, so
+        # history room vanished and charged size grew ~10%). Last
+        # 10 actions, short labels, deliverable path named once.
         out_dir = os.path.dirname(self.deliverable_path) or "."
         done = "; ".join(
-            f"{label}" + (f" x{count}" if count > 1 else "")
-            for label, count, _turn, _snip in list(self.actions.values())[-14:]
+            _shorten(label, 70) + (f" x{count}" if count > 1 else "")
+            for label, count, _turn, _snip in list(self.actions.values())[-10:]
         ) or "nothing yet"
         files = ", ".join(
-            _shorten(p, 60) for p in self.files_written[-8:]
+            _shorten(p, 50) for p in self.files_written[-6:]
         ) or "none"
         if self.deliverable_status in ("ok", "ok_basic"):
             nxt = (
-                "Deliverable exists: keep improving the files in "
-                f"{out_dir}/ and re-zip + verify after every change."
+                "Next: improve the files in place, re-zip + verify "
+                "after every change."
             )
         else:
             nxt = (
-                f"Next: write the deliverable files into {out_dir}/, "
-                f"zip exactly those files into {self.deliverable_path}, "
-                "verify with `unzip -l`. Files elsewhere do not count."
+                f"Next: write deliverable files into {out_dir}/ in "
+                "small write_file chunks (append=true), one file "
+                "per turn, then zip + `unzip -l` verify."
             )
         return (
             "[harness progress state -- authoritative; older context "
             "is trimmed, this block is not]\n"
             f"Turns done: {turns}. Stage: {self.stage}. Deliverable "
             f"{self.deliverable_path}: {self.deliverable_status} "
-            "(only this zip is graded; reply text is not).\n"
+            "(only this zip is graded).\n"
             f"Already done -- do NOT repeat: {done}.\n"
             f"Files written: {files}.\n{nxt}"
         )
@@ -749,21 +863,25 @@ def _deliverable_reminder(
     Run #14 got this order once at checkpoint and once at wrap-up;
     both were trimmed/forgotten and exploration continued. Now it
     rides every request from the checkpoint on (one message updated
-    in place, escalating count) until the deliverable exists.
+    in place, escalating count) until the deliverable exists. Run
+    #15 then showed the wording matters as much as the repetition:
+    "write every file now" made the model attempt the whole
+    deliverable per reply, truncated by the output cap before the
+    tool call landed, 13 reminders in a row. So the order is now
+    one small step: this turn, one chunk of one file.
     """
     out_dir = os.path.dirname(path) or "."
     return (
         f"{stage.upper()} REMINDER #{repeats} ({turns} turns used): "
-        f"deliverable {path} is still {status} -- nothing is graded "
-        "until this zip exists, and attempts are nearly spent. Do "
-        "exactly this now, no exploration first: (1) write every "
-        f"deliverable file with the best values you have into "
-        f"{out_dir}/ (approximate beats missing); (2) zip exactly "
-        f"those files into {path} -- list them explicitly, never zip "
-        "the folder containing the zip, use python3 zipfile if `zip` "
-        f"is absent; (3) verify with `unzip -l {path}`. A script in "
-        "/tmp, files in another folder, and claims in your reply do "
-        f"not count -- only {path} is graded."
+        f"{path} is still {status} -- only this zip is graded and "
+        "attempts are nearly spent. Small steps, no exploration: "
+        "THIS turn emit one write_file call with the first ~800 "
+        f"characters of the first deliverable file into {out_dir}/ "
+        "(best values you have; approximate beats missing). "
+        "Continue with write_file append=true chunks, one file per "
+        "turn -- never all files in one reply, it gets truncated "
+        "before the tool call lands. When the files exist, zip "
+        f"exactly them into {path} and verify with `unzip -l`."
     )
 
 
@@ -794,9 +912,10 @@ SYSTEM = (
     "one compact command or one small chunk of content per call -- long "
     "arguments with nested quotes and heredocs risk being rejected as "
     "invalid JSON before they run, and an over-long call is cut off "
-    "mid-argument by the reply cap. Build large files in pieces (short "
-    "write_file calls to part files, then cat them together; or a short "
-    "script that generates the content). "
+    "mid-argument by the reply cap. Build large files in pieces: "
+    "write_file with at most ~800 characters, then write_file "
+    "append=true for each next chunk (or a short script that "
+    "generates the content). "
     "Do all arithmetic by running code, never in your head. Turns are "
     "scarce and rate-limited: write a first complete version of each "
     "deliverable early (by turn 10 at the latest) exactly where and in "
@@ -805,15 +924,27 @@ SYSTEM = (
     "deliverable is always on disk. "
     "Your reply text is never executed and never graded -- only files on "
     "disk are graded. Never paste code into your reply: run it with the "
-    "bash tool instead. Your first reply must call a tool. A reply with "
-    "no tool call ends the run, so only reply without a tool call when "
-    "every deliverable exists on disk and you have just verified it with "
-    "bash (ls the output folder): a short summary of each deliverable, "
-    "where it is, and the key results."
+    "bash tool instead. Your first reply must call a tool. Every reply: "
+    "tool call first, prose last and at most a sentence or two -- long "
+    "reasoning or explanation before the call hits the reply cap and "
+    "the call never lands, wasting the turn (run #15 scored 0 exactly "
+    "this way). One small step per turn beats one giant reply. "
+    "A reply with no tool call ends the run, so only reply without a "
+    "tool call when every deliverable exists on disk and you have just "
+    "verified it with bash (ls the output folder): a short summary of "
+    "each deliverable, where it is, and the key results."
 )
 
 
-def _tool(name: str, description: str, **params: str) -> dict[str, Any]:
+def _tool(
+    name: str,
+    description: str,
+    optional: dict[str, str] | None = None,
+    **params: str,
+) -> dict[str, Any]:
+    properties = {k: {"type": v} for k, v in params.items()}
+    if optional:
+        properties.update({k: {"type": v} for k, v in optional.items()})
     return {
         "type": "function",
         "function": {
@@ -821,7 +952,7 @@ def _tool(name: str, description: str, **params: str) -> dict[str, Any]:
             "description": description,
             "parameters": {
                 "type": "object",
-                "properties": {k: {"type": v} for k, v in params.items()},
+                "properties": properties,
                 "required": list(params),
             },
         },
@@ -844,7 +975,9 @@ TOOLS = [
     _tool(
         "write_file",
         "Create or overwrite a file; parent folders are created. Keep "
-        "content short -- write large files as part files and cat them.",
+        "content short (at most ~800 chars); continue a file with "
+        "append=true chunks instead of one long content.",
+        optional={"append": "boolean"},
         path="string",
         content="string",
     ),
@@ -971,11 +1104,12 @@ class OpenAIModel:
         # be made in one place, with the session deadline in view.
         self._client = AsyncOpenAI(max_retries=0, timeout=1800)
         self._model = MODEL
-        self._effort = os.environ.get("REASONING_EFFORT") or (
-            "max"
-            if any(m in MODEL.lower() for m in ("claude", "glm", "gpt-6", "deepseek-v4"))
-            else "high"
-        )
+        # Explicit reasoning level (run #15: "high" + 1536 cap =
+        # reasoning ate the whole reply, tool call never emitted).
+        # See _reasoning_effort: gpt-oss defaults to "low" here and
+        # the field is never omitted for it, because the evaluation
+        # gateway defaults an omitted level back to "high".
+        self._effort = _reasoning_effort()
 
     def _mark_cache(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Claude only caches a prefix at explicit breakpoints; mark two."""
@@ -1017,17 +1151,20 @@ class OpenAIModel:
         # prompt + max_completion_tokens against its 8,000 ceiling).
         # temperature defaults to MODEL_TEMPERATURE; the loop bumps it on
         # bad-tool-JSON recovery re-asks (run #11).
+        kwargs: dict[str, Any] = {}
+        if self._effort:
+            kwargs["reasoning_effort"] = self._effort
         stream = await asyncio.wait_for(
             self._client.chat.completions.create(
                 model=self._model,
                 messages=self._mark_cache(messages),
                 tools=tools,
                 tool_choice=tool_choice,
-                reasoning_effort=self._effort,
                 temperature=MODEL_TEMPERATURE if temperature is None else temperature,
                 max_completion_tokens=max_tokens or MAX_OUTPUT_TOKENS,
                 stream=True,
                 stream_options={"include_usage": True},
+                **kwargs,
             ),
             timeout=timeout,
         )
@@ -1216,8 +1353,35 @@ async def run_tool(session: ple_bridge.Session, call: dict[str, Any]) -> str:
                 return _binary_refusal(path)
             return clip(data.decode("utf-8", "replace"))
         if name == "write_file":
-            size = await session.write_file(str(args["path"]), str(args["content"]))
-            return f"wrote {size} bytes to {args['path']}"
+            path = str(args["path"])
+            content = str(args["content"])
+            if args.get("append"):
+                # Chunked writing (run #15): one giant content
+                # argument is truncated by the output cap before the
+                # call lands, so files grow by append chunks. The
+                # bridge has no append primitive; read + concat +
+                # write here costs no model turn. Existence is
+                # checked first so a failed read can never silently
+                # overwrite the file with just the new chunk, and
+                # binary targets are refused (decode/re-encode
+                # would corrupt them).
+                safe = path.replace("'", "'\\''")
+                probe = await session.exec(
+                    f"test -f '{safe}' && echo EXISTS || echo MISSING"
+                )
+                if str(probe.get("output", "")).strip().endswith("EXISTS"):
+                    existing = await session.read_file(path)
+                    if _looks_binary(existing):
+                        return (
+                            f"error: {path} is binary; append only "
+                            "works on text files -- generate binary "
+                            "files with a script instead"
+                        )
+                    content = existing.decode("utf-8", "replace") + content
+                size = await session.write_file(path, content)
+                return f"appended; {path} is now {size} bytes"
+            size = await session.write_file(path, content)
+            return f"wrote {size} bytes to {path}"
         return f"error: there is no tool named {name}"
     except (ple_bridge.TaskError, KeyError, ValueError) as exc:
         return f"error: {type(exc).__name__}: {exc}"
@@ -1429,16 +1593,14 @@ def _deliverable_nudge(path: str, status: str) -> str:
     }.get(status, "the file could not be verified")
     return (
         f"Your deliverable at {path} is unusable: {why}. Do not summarise "
-        "yet -- rebuild it for real. First write the actual files with "
-        "real content (run Python code with the bash tool; never `touch` "
-        "empty files and never paste code in your reply). Then create the "
-        "zip from the individual files, NOT by zipping the folder that "
-        "contains the zip itself (`zip -r output/submission.zip output` "
-        "fails because the zip is inside what it zips -- list the files "
-        "explicitly, e.g. `cd output && zip submission.zip *.xlsx *.dxf "
-        "*.pdf *.md`). Verify before your next summary with "
-        f"`python3 -c \"import zipfile; print(zipfile.ZipFile('{path}')"
-        ".namelist())\"` or `unzip -l`. Only reply without a tool call "
+        "yet -- rebuild it for real, in small steps: one file per turn, "
+        "write_file chunks of at most ~800 characters continued with "
+        "append=true (a giant reply truncates before the tool call "
+        "lands); run Python code with the bash tool for binary files, "
+        "never `touch` empty files, never paste code in your reply. "
+        "Then zip the individual files listed explicitly, NOT the "
+        "folder containing the zip itself. Verify with `unzip -l` "
+        "before your next summary; only reply without a tool call "
         "once that check lists the files."
     )
 
@@ -1470,6 +1632,14 @@ async def solve(session: ple_bridge.Session) -> str:
     messages.append(state_message)
     reminder_message: dict[str, Any] | None = None
     reminder_repeats = 0
+    # The one-shot checkpoint/wrap-up order currently in history.
+    # Once the repeating reminder takes over it is removed: both
+    # orders in the prompt at once is fixed cost the trimmer cannot
+    # cut (run #15 prompt estimate hit ~4632 vs the 4200 budget).
+    stage_message: dict[str, Any] | None = None
+    # Consecutive replies truncated before any tool call (run #15:
+    # 10 of them, each answered with "continue where it stopped").
+    consecutive_truncations = 0
     nudges, head = 0, ""
     guard_nudges = 0
     tool_calls_made = 0
@@ -1586,21 +1756,31 @@ async def solve(session: ple_bridge.Session) -> str:
                         f"charged_tokens={charged_tokens} "
                         f"deliverable={status}"
                     )
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                _checkpoint_message(
-                                    deliverable_path, status, turns
-                                )
-                                if stage == "checkpoint"
-                                else _wrapup_message(
-                                    deliverable_path, status, turns
-                                )
-                            ),
-                        }
-                    )
+                    if stage_message is not None and any(
+                        m is stage_message for m in messages
+                    ):
+                        messages.remove(stage_message)
+                    stage_message = {
+                        "role": "user",
+                        "content": (
+                            _checkpoint_message(
+                                deliverable_path, status, turns
+                            )
+                            if stage == "checkpoint"
+                            else _wrapup_message(
+                                deliverable_path, status, turns
+                            )
+                        ),
+                    }
+                    messages.append(stage_message)
                 elif status not in ("ok", "ok_basic", "uncheckable"):
+                    # The repeating reminder carries the order now;
+                    # the one-shot stage message leaves the prompt.
+                    if stage_message is not None and any(
+                        m is stage_message for m in messages
+                    ):
+                        messages.remove(stage_message)
+                        stage_message = None
                     reminder_repeats += 1
                     text = _deliverable_reminder(
                         deliverable_path, status, turns, stage,
@@ -1854,7 +2034,9 @@ async def solve(session: ple_bridge.Session) -> str:
         shrink_retries = 0
         bad_json_retries = 0
         temperature = MODEL_TEMPERATURE
-        recovery_message = None
+        # recovery_message is NOT reset here: it stays until a
+        # tool-call reply proves the correction landed, then it is
+        # removed from history (fixed prompt cost, run #15).
         in_tok = reply.usage.get("input", 0)
         out_tok = reply.usage.get("output", 0)
         cache_tok = reply.usage.get("cache", 0)
@@ -1887,10 +2069,43 @@ async def solve(session: ple_bridge.Session) -> str:
                     "daily cap (200,000 tokens/day per model); wrap-up "
                     "and hard-stop budgets fire before the wall."
                 )
+        cut = reply.finish_reason == "length"
+        if cut and not reply.tool_calls and not final_wrap:
+            # Truncated before the tool call (run #15: 10 turns,
+            # reasoning at effort "high" ate the 1536 cap, the old
+            # "continue where it stopped" nudge invited the same
+            # giant reply again, no file was ever written). Discard
+            # the partial text -- it never enters history or the
+            # final message -- and correct instead of continuing:
+            # tool call only, short reasoning, small append chunks.
+            # Bounded by the budget clocks, not MAX_NUDGES: each
+            # correction is a real chance to recover, and the hard
+            # stop still ends the run with the summary.
+            consecutive_truncations += 1
+            await session.log(
+                f"truncated tool-less reply "
+                f"#{consecutive_truncations} (finish_reason=length, "
+                f"out={out_tok}); discarding partial text, "
+                "correcting to small-step tool calls"
+            )
+            observation = _truncation_observation(
+                consecutive_truncations, output_cap
+            )
+            if recovery_message is not None and any(
+                m is recovery_message for m in messages
+            ):
+                recovery_message["content"] = observation
+            else:
+                recovery_message = {
+                    "role": "user",
+                    "content": observation,
+                }
+                messages.append(recovery_message)
+            continue
+        consecutive_truncations = 0
         text = head + reply.text
         if text:
             session.final_message = text  # what goes out if time runs out first
-        cut = reply.finish_reason == "length"
         if final_wrap or not reply.tool_calls:
             # A text-only reply ends the run ONLY if the model has already
             # done real work with tools. Run #6 died here: the model wrote
@@ -1927,9 +2142,7 @@ async def solve(session: ple_bridge.Session) -> str:
             nudges, head = nudges + 1, text
             if reply.raw_message.get("content"):
                 messages.append(reply.raw_message)
-            if cut:
-                nudge = "Your reply was cut off; continue where it stopped."
-            elif tool_calls_made == 0:
+            if tool_calls_made == 0:
                 nudge = (
                     "You have not used any tool yet, so nothing on disk has "
                     "changed and there is nothing to grade. Your reply text "
@@ -1941,6 +2154,14 @@ async def solve(session: ple_bridge.Session) -> str:
             messages.append({"role": "user", "content": nudge})
             continue
         nudges, head = 0, ""
+        # A tool call landed: any bad-JSON / truncation correction
+        # has served its purpose and leaves the prompt (fixed cost
+        # the trimmer cannot cut, run #15).
+        if recovery_message is not None and any(
+            m is recovery_message for m in messages
+        ):
+            messages.remove(recovery_message)
+        recovery_message = None
         tool_calls_made += len(reply.tool_calls)
         messages.append(reply.raw_message)
         for call in reply.tool_calls:
