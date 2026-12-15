@@ -134,6 +134,24 @@ Guardrails (from DESIGN.md stage B)
   the verifier could not read it. A bad deliverable earns up to
   MAX_DELIVERABLE_NUDGES extra nudges to rebuild it; after that the run
   ends with whatever is on disk rather than looping forever.
+* Content gate (run #16: first workflow success, still 0 -- at
+  reasoning "low" the model rushed: read task.md once, never looked
+  at templates/library, wrote a placeholder generator to a relative
+  path that landed outside the deliverable folder, zipped the empty
+  output dir -- entries `output/` and `output/.keep` -- and declared
+  done after 7 requests; the check above saw a non-empty namelist
+  and waved it through). The check now inspects contents: a zip
+  with no real file (only directories, .keep placeholders, 0-byte
+  entries) is "hollow", and when the instruction names the required
+  files they are parsed and matched by basename -- missing ones make
+  it "incomplete", named in every reminder and bounce. Hollow /
+  incomplete keeps the checkpoint reminder riding and bounces a
+  done-claim back to work (done gate, capped, budget clocks behind
+  it). Reasoning effort goes back up to "medium": the truncation
+  correction now catches cap overruns, charged tokens count
+  requested size either way, and low's failure mode -- shallow
+  placeholder work inside real files -- is the one no content check
+  can see.
 * Behaviour layer (run #14: first clean completion -- 30 turns, zero
   429s -- still scored 0 because the deliverable never existed; the
   model re-ran ls/mkdir/read_task.md all run, ignored the checkpoint
@@ -161,11 +179,13 @@ Guardrails (from DESIGN.md stage B)
   produce the whole deliverable in one reply was cut off before
   the call was emitted; the old "continue where it stopped" nudge
   invited the same giant reply again). Fixes: reasoning_effort
-  is explicit and "low" for gpt-oss (omitting it would let the
-  evaluation gateway default it back to "high" -- upstream
-  docs/models.md; REASONING_EFFORT overrides); a reply truncated
-  before its tool call is discarded whole and answered with an
-  escalating small-step correction, never a continuation nudge;
+  is explicit for gpt-oss (omitting it would let the evaluation
+  gateway default it back to "high" -- upstream docs/models.md;
+  REASONING_EFFORT overrides; "low" for #16, rebalanced to
+  "medium" after #16 rushed -- see content gate above); a reply
+  truncated before its tool call is discarded whole and answered
+  with an escalating small-step correction, never a continuation
+  nudge;
   write_file grows files by append=true chunks; checkpoint /
   reminder orders say one file per turn, never all files in one
   reply; the system prompt makes tool-call-first a hard rule.
@@ -226,9 +246,17 @@ SUMMARY_RESERVE_SEC = 240.0
 PACE_TPM_ENV = "PLE_PACE_TPM"
 DEFAULT_PACE_TPM = 8_000.0
 MAX_NUDGES = 3
-# A model that says "done" with a missing/empty/invalid deliverable gets
-# this many extra nudges to rebuild it (run #7: 0-byte submission.zip).
-MAX_DELIVERABLE_NUDGES = 2
+# Done gate (runs #7, #16): a model that says "done" while the
+# deliverable is missing/empty/invalid -- or, since #16, hollow (zip
+# of an empty folder: only directory/.keep entries) or incomplete
+# (required files named in the instruction absent from the zip) --
+# is bounced back to work with the exact defect named, this many
+# times. Each bounce can be followed by many tool turns, so 6
+# done-claims is generous; the cap plus the budget clocks (hard turn
+# / attempts / tokens) bound the loop if the model cannot or will
+# not produce the files, and the run then ends with whatever is on
+# disk instead of looping forever.
+MAX_DELIVERABLE_NUDGES = 6
 # The deliverable path is named in the instruction, e.g. "write your
 # deliverable to `/filesystem/.../output/submission.zip`".
 DELIVERABLE_RE = re.compile(r"(/[^\s\"'`]+?\.zip)")
@@ -297,29 +325,37 @@ def _reasoning_effort() -> str | None:
     -- 10 tool-less truncated turns, no file ever written, score 0.
     Reasoning tokens count against max_completion_tokens for
     gpt-oss, so at this cap the effort level IS the truncation
-    budget. "low" keeps reasoning to a few hundred tokens and the
-    tool call lands early in the reply; "medium" only shrinks the
-    same failure (a hard step can still reason past ~1k tokens
-    before calling). Quality cost is bounded: arithmetic runs in
-    code, not in the model's head, and each turn's decision is one
-    small next step -- what scored 0 was never reaching the tools.
+    budget. Run #16 then showed the other end: "low" fixed the
+    truncation and the model rushed -- one read of task.md, no
+    look at templates/library, a placeholder script written to a
+    wrong relative path, an empty folder zipped, done after 7
+    requests and 44k charged tokens. "medium" is the rebalance:
+    the truncation correction now catches replies that overrun
+    the cap (discard + small-step order, bounded by the budget
+    clocks), so medium's worst case is a wasted attempt, while
+    low's worst case -- shallow placeholder content inside real
+    files -- is invisible to the deliverable content gate.
+    Charged tokens count requested size (prompt + cap) either
+    way, so medium costs no more quota per attempt; #16 spent
+    44k of the 200k day, the headroom is there.
     The value must be sent EXPLICITLY for gpt-oss: upstream
     docs/models.md says the evaluation gateway defaults an omitted
     reasoning level to the model's highest ("high" for gpt-oss),
     so omitting the field would silently restore the #15 failure
     in the final evaluation; low/medium/high are gpt-oss-native
     levels, legal on google-cloud/gpt-oss-120b. REASONING_EFFORT
-    overrides (submission.yaml sets "low" so the choice is visible
-    where the evaluator reads it; raise it there if the output cap
-    is ever raised for the final). "off"/"none" omits the field --
-    only for endpoints that reject it, never for gpt-oss.
+    overrides (submission.yaml sets "medium" so the choice is
+    visible where the evaluator reads it; if truncation returns,
+    drop it back to "low" -- the content gate still forces real
+    files either way). "off"/"none" omits the field -- only for
+    endpoints that reject it, never for gpt-oss.
     """
     env = os.environ.get("REASONING_EFFORT", "").strip().lower()
     if env:
         return None if env in ("off", "none") else env
     model = MODEL.lower()
     if "gpt-oss" in model:
-        return "low"
+        return "medium"
     if any(m in model for m in ("claude", "glm", "gpt-6", "deepseek-v4")):
         return "max"
     return "high"
@@ -593,7 +629,9 @@ def _budget_stage(
     return None
 
 
-def _checkpoint_message(path: str, status: str, turns: int) -> str:
+def _checkpoint_message(
+    path: str, status: str, turns: int, detail: str = ""
+) -> str:
     """Early-checkpoint order (run #12: 47 turns, nothing on disk).
 
     Small steps, explicitly: run #15 heard "write every file now"
@@ -611,33 +649,43 @@ def _checkpoint_message(path: str, status: str, turns: int) -> str:
             "and gradable if the run is cut off."
         )
     out_dir = os.path.dirname(path) or "."
+    state = f"{status} ({detail})" if detail else status
     return (
         f"Budget checkpoint ({turns} turns used, deliverable "
-        f"{path} is {status}): stop exploring and write a FIRST "
+        f"{path} is {state}): stop exploring and write a FIRST "
         "COMPLETE version now, in small steps -- one file per turn, "
         "each write_file chunk at most ~800 characters, continued "
         "with append=true; never one giant reply (it is truncated "
-        f"before the tool call lands). Files go in {out_dir}/, then "
+        f"before the tool call lands). Files go in {out_dir}/ "
+        "(absolute paths only -- a relative path writes to the "
+        "wrong folder and the zip stays empty, run #16), then "
         f"zip exactly those files into {path} (list them; never zip "
         "the folder containing the zip; /tmp scripts do not count "
-        f"-- only {path} is graded) and verify with `unzip -l`. "
+        f"-- only {path} is graded) and verify with `unzip -l`: "
+        "every required file must be listed with non-zero size, "
+        "or you are not done. "
         "Approximate beats missing. Then improve in place, "
         "re-zipping after each change. This order repeats every "
-        "turn until the zip exists."
+        "turn until the zip contains the real files."
     )
 
 
-def _wrapup_message(path: str, status: str, turns: int) -> str:
+def _wrapup_message(
+    path: str, status: str, turns: int, detail: str = ""
+) -> str:
     """Wrap-up order: exploration is over, only delivery remains."""
+    state = f"{status} ({detail})" if detail else status
     return (
         f"WRAP-UP ({turns} turns used, deliverable {path} is "
-        f"{status}): budget nearly spent. Stop exploring; repeat "
+        f"{state}): budget nearly spent. Stop exploring; repeat "
         "inspections are blocked. Remaining turns, small steps "
         "only: (1) finish each deliverable file in write_file "
         "chunks of at most ~800 characters (append=true), one file "
-        "per turn -- never all files in one reply, it truncates; "
+        "per turn, absolute paths only -- never all files in one "
+        "reply, it truncates; "
         "(2) zip the individual files listed explicitly; "
-        "(3) verify (`unzip -l`) against the task; (4) summary, "
+        "(3) verify with `unzip -l` that every required file is "
+        "listed with non-zero size; (4) summary, "
         "no tool call. Approximate and complete grades; unfinished "
         "exploration scores 0."
     )
@@ -739,6 +787,9 @@ class ProgressState:
     def __init__(self, deliverable_path: str) -> None:
         self.deliverable_path = deliverable_path
         self.deliverable_status = "not checked yet"
+        # Content-gate detail (run #16): which required files are
+        # missing, or what hollow entries the zip actually holds.
+        self.deliverable_detail = ""
         self.stage = "explore"
         self.generation = 0  # bumped by every write_file
         # key -> [label, count, last turn, result snippet]
@@ -788,13 +839,21 @@ class ProgressState:
             nxt = (
                 f"Next: write deliverable files into {out_dir}/ in "
                 "small write_file chunks (append=true), one file "
-                "per turn, then zip + `unzip -l` verify."
+                "per turn, absolute paths only, then zip + "
+                "`unzip -l` verify every required file is listed "
+                "non-zero."
             )
+        detail = (
+            f" ({_shorten(self.deliverable_detail, 120)})"
+            if self.deliverable_detail
+            and self.deliverable_status not in ("ok", "ok_basic")
+            else ""
+        )
         return (
             "[harness progress state -- authoritative; older context "
             "is trimmed, this block is not]\n"
             f"Turns done: {turns}. Stage: {self.stage}. Deliverable "
-            f"{self.deliverable_path}: {self.deliverable_status} "
+            f"{self.deliverable_path}: {self.deliverable_status}{detail} "
             "(only this zip is graded).\n"
             f"Already done -- do NOT repeat: {done}.\n"
             f"Files written: {files}.\n{nxt}"
@@ -856,9 +915,14 @@ def _repeat_blocked(
 
 
 def _deliverable_reminder(
-    path: str, status: str, turns: int, stage: str, repeats: int
+    path: str,
+    status: str,
+    turns: int,
+    stage: str,
+    repeats: int,
+    detail: str = "",
 ) -> str:
-    """Repeated checkpoint/wrap-up order while the zip is missing.
+    """Repeated checkpoint/wrap-up order while the zip is not real.
 
     Run #14 got this order once at checkpoint and once at wrap-up;
     both were trimmed/forgotten and exploration continued. Now it
@@ -868,20 +932,27 @@ def _deliverable_reminder(
     "write every file now" made the model attempt the whole
     deliverable per reply, truncated by the output cap before the
     tool call landed, 13 reminders in a row. So the order is now
-    one small step: this turn, one chunk of one file.
+    one small step: this turn, one chunk of one file. Run #16
+    added the content gate: hollow/incomplete also rides here,
+    with the missing files named -- an empty-folder zip is not
+    "exists", it is this reminder until real files are inside.
     """
     out_dir = os.path.dirname(path) or "."
+    state = f"{status} ({detail})" if detail else status
     return (
         f"{stage.upper()} REMINDER #{repeats} ({turns} turns used): "
-        f"{path} is still {status} -- only this zip is graded and "
+        f"{path} is still {state} -- only this zip is graded and "
         "attempts are nearly spent. Small steps, no exploration: "
         "THIS turn emit one write_file call with the first ~800 "
         f"characters of the first deliverable file into {out_dir}/ "
-        "(best values you have; approximate beats missing). "
+        "(best values you have; approximate beats missing; "
+        "absolute paths only -- relative paths land in the wrong "
+        "folder). "
         "Continue with write_file append=true chunks, one file per "
         "turn -- never all files in one reply, it gets truncated "
         "before the tool call lands. When the files exist, zip "
-        f"exactly them into {path} and verify with `unzip -l`."
+        f"exactly them into {path} and verify with `unzip -l` "
+        "that every required file is listed with non-zero size."
     )
 
 
@@ -915,7 +986,12 @@ SYSTEM = (
     "mid-argument by the reply cap. Build large files in pieces: "
     "write_file with at most ~800 characters, then write_file "
     "append=true for each next chunk (or a short script that "
-    "generates the content). "
+    "generates the content). Always use absolute paths in tool calls "
+    "and scripts: bash starts in the workdir above, so a relative "
+    "path like output/... writes to the wrong folder and the "
+    "deliverable zip stays empty (run #16 scored 0 exactly this way). "
+    "Inspect templates/ and the governing documents before writing "
+    "deliverables -- placeholder content scores 0. "
     "Do all arithmetic by running code, never in your head. Turns are "
     "scarce and rate-limited: write a first complete version of each "
     "deliverable early (by turn 10 at the latest) exactly where and in "
@@ -929,10 +1005,12 @@ SYSTEM = (
     "reasoning or explanation before the call hits the reply cap and "
     "the call never lands, wasting the turn (run #15 scored 0 exactly "
     "this way). One small step per turn beats one giant reply. "
-    "A reply with no tool call ends the run, so only reply without a "
-    "tool call when every deliverable exists on disk and you have just "
-    "verified it with bash (ls the output folder): a short summary of "
-    "each deliverable, where it is, and the key results."
+    "A reply with no tool call ends the run, and the harness checks "
+    "the zip's contents first: only reply without a tool call after "
+    "`unzip -l` on the deliverable lists every required file with "
+    "non-zero size -- paste that listing in your summary, with each "
+    "deliverable, where it is, and the key results. An empty or "
+    "incomplete zip sends you back to work."
 )
 
 
@@ -1105,8 +1183,9 @@ class OpenAIModel:
         self._client = AsyncOpenAI(max_retries=0, timeout=1800)
         self._model = MODEL
         # Explicit reasoning level (run #15: "high" + 1536 cap =
-        # reasoning ate the whole reply, tool call never emitted).
-        # See _reasoning_effort: gpt-oss defaults to "low" here and
+        # reasoning ate the whole reply, tool call never emitted;
+        # run #16: "low" rushed a placeholder). See
+        # _reasoning_effort: gpt-oss defaults to "medium" here and
         # the field is never omitted for it, because the evaluation
         # gateway defaults an omitted level back to "high".
         self._effort = _reasoning_effort()
@@ -1544,27 +1623,108 @@ def _deliverable_path(session: ple_bridge.Session) -> str:
     return os.path.join(session.workdir, "output", "submission.zip")
 
 
-async def _check_deliverable(session: ple_bridge.Session, path: str) -> str:
-    """Check the deliverable on disk. One of ok / ok_basic / missing /
-    empty / invalid / uncheckable.
+# Required deliverable files, parsed from the instruction (run #16:
+# the zip existed and opened, so the old check passed it -- inside
+# were only `output/` and `output/.keep`). The instruction family
+# lists them as bold numbered items ("**1. `lateral_schedule.xlsx`**"
+# ... "**5. `design_basis.md`**"); that pattern is precise. The
+# fallback -- backtick filenames with deliverable extensions -- is
+# deliberately conservative (no paths, no template/example/input
+# names, not task.md or the zip itself) because a false required
+# file costs reminder/bounce turns, though the caps bound that.
+# No parse at all is fine: the check then only demands real
+# non-empty content.
+_NUMBERED_FILE_RE = re.compile(r"\*\*\d+\.\s*`([^`]+)`\*\*")
+_BACKTICK_FILE_RE = re.compile(r"`([\w.\-]+\.[\w]{1,5})`")
+_DELIVERABLE_EXTS = frozenset(
+    ".xlsx .xls .docx .pptx .pdf .dxf .dwg .csv .tsv .md .txt "
+    ".json .png .jpg .jpeg .svg .html .xml .yaml .yml".split()
+)
+_NOT_REQUIRED = ("template", "example", "sample", "input", "task.md")
 
-    Prefers a real zipfile check (python3 is expected in the task
-    container -- the agent is told to do its arithmetic in code); falls
-    back to the PK magic bytes when python3 is not on PATH. A zip must
-    contain at least one entry: an empty archive grades the same as no
-    file. Any failure to run the check at all is "uncheckable", and the
-    caller treats that as a pass -- the guard must never brick a good
-    run because the check itself broke.
+
+def _required_files(instruction: str) -> list[str]:
+    """Filenames the instruction says the zip must contain."""
+    text = instruction or ""
+    found: list[str] = []
+    for name in _NUMBERED_FILE_RE.findall(text):
+        base = os.path.basename(name.strip())
+        if base and "." in base and base not in found:
+            found.append(base)
+    if not found:
+        for name in _BACKTICK_FILE_RE.findall(text):
+            base = os.path.basename(name)
+            low = base.lower()
+            if (
+                os.path.splitext(low)[1] in _DELIVERABLE_EXTS
+                and low != "submission.zip"
+                and not any(word in low for word in _NOT_REQUIRED)
+                and base not in found
+            ):
+                found.append(base)
+    return found[:12]
+
+
+# Runs inside the task container (python3 -c). Prints one line:
+# STATUS or "STATUS detail". A real entry is a non-directory file
+# with size > 0 that is not a .keep placeholder -- run #16's zip
+# held exactly `output/` + `output/.keep` and passed the old
+# namelist-non-empty check. Required files match by basename,
+# case-insensitive, and must themselves be real (a 0-byte
+# lateral_schedule.xlsx counts as missing). Any crash exits
+# nonzero and the shell reports INVALID.
+_ZIP_CHECK_SCRIPT = (
+    "import os,sys,zipfile\n"
+    "z=zipfile.ZipFile(sys.argv[1])\n"
+    "bad=z.testzip()\n"
+    "infos=z.infolist()\n"
+    "real=[i for i in infos if not i.is_dir() and i.file_size>0 "
+    "and os.path.basename(i.filename) not in ('.keep','.gitkeep')]\n"
+    "req=[r for r in sys.argv[2].split(',') if r]\n"
+    "have={os.path.basename(i.filename).lower() for i in real}\n"
+    "missing=[r for r in req if r.lower() not in have]\n"
+    "if bad is not None:\n"
+    "    print('INVALID corrupt entry '+bad)\n"
+    "elif not real:\n"
+    "    print('HOLLOW entries: '+"
+    "(', '.join(i.filename for i in infos[:6]) or 'none'))\n"
+    "elif missing:\n"
+    "    print('INCOMPLETE missing: '+', '.join(missing))\n"
+    "else:\n"
+    "    print('OK '+str(len(real))+' files')\n"
+)
+
+
+async def _check_deliverable(
+    session: ple_bridge.Session,
+    path: str,
+    required: list[str] | tuple[str, ...] = (),
+) -> tuple[str, str]:
+    """Check the deliverable on disk: (status, detail).
+
+    Status is one of ok / ok_basic / missing / empty / hollow /
+    incomplete / invalid / uncheckable. Content, not just
+    existence (run #16): hollow = zip opens but holds no real file
+    (only directories, .keep placeholders, 0-byte entries);
+    incomplete = real files exist but required ones named in the
+    instruction are absent or 0-byte -- detail names them, and the
+    reminder/bounce wording repeats them to the model. Prefers a
+    real zipfile check (python3 is expected in the task container
+    -- the agent is told to do its arithmetic in code); falls back
+    to the PK magic bytes when python3 is not on PATH (ok_basic:
+    contents unverifiable, treated as a pass). Any failure to run
+    the check at all is "uncheckable", also a pass -- the guard
+    must never brick a good run because the check itself broke.
     """
     safe = path.replace("'", "'\\''")
+    req = ",".join(required).replace("'", "'\\''")
     command = (
         f"p='{safe}'\n"
         "if [ ! -e \"$p\" ]; then echo MISSING\n"
         "elif [ ! -s \"$p\" ]; then echo EMPTY\n"
         "elif command -v python3 >/dev/null 2>&1; then\n"
-        "  if python3 -c \"import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]);"
-        " sys.exit(0 if z.testzip() is None and z.namelist() else 1)\" \"$p\""
-        " 2>/dev/null; then echo OK; else echo INVALID; fi\n"
+        f"  python3 -c \"{_ZIP_CHECK_SCRIPT}\" \"$p\" '{req}' "
+        "2>/dev/null || echo INVALID\n"
         "elif [ \"$(head -c 2 \"$p\")\" = \"PK\" ]; then echo OK_BASIC\n"
         "else echo INVALID\n"
         "fi"
@@ -1573,16 +1733,21 @@ async def _check_deliverable(session: ple_bridge.Session, path: str) -> str:
         result = await session.exec(command)
     except Exception as exc:  # noqa: BLE001 - guard must fail open
         await session.log(f"deliverable check failed to run ({exc}); skipping guard")
-        return "uncheckable"
+        return "uncheckable", ""
     out = str(result.get("output", "")).strip().splitlines()
-    status = out[-1].strip().upper() if out else ""
-    if status in ("OK", "OK_BASIC", "MISSING", "EMPTY", "INVALID"):
-        return status.lower()
-    return "uncheckable"
+    line = out[-1].strip() if out else ""
+    status, _, detail = line.partition(" ")
+    status = status.upper()
+    if status in (
+        "OK", "OK_BASIC", "MISSING", "EMPTY",
+        "HOLLOW", "INCOMPLETE", "INVALID",
+    ):
+        return status.lower(), detail.strip()[:200]
+    return "uncheckable", ""
 
 
-def _deliverable_nudge(path: str, status: str) -> str:
-    """Tell the model its deliverable is unusable and how to rebuild it."""
+def _deliverable_nudge(path: str, status: str, detail: str = "") -> str:
+    """Done-gate bounce: name the exact defect and the rebuild steps."""
     why = {
         "missing": "the file does not exist yet",
         "empty": (
@@ -1590,18 +1755,32 @@ def _deliverable_nudge(path: str, status: str) -> str:
             "with empty content do not create a deliverable"
         ),
         "invalid": "the file is not a readable zip",
+        "hollow": (
+            "the zip contains no real files"
+            + (f" ({detail})" if detail else "")
+            + " -- zipping an empty folder, or files written to a "
+            "relative path outside the deliverable folder, grades 0"
+        ),
+        "incomplete": (
+            "required files are missing from the zip"
+            + (f" ({detail})" if detail else "")
+        ),
     }.get(status, "the file could not be verified")
     return (
-        f"Your deliverable at {path} is unusable: {why}. Do not summarise "
-        "yet -- rebuild it for real, in small steps: one file per turn, "
-        "write_file chunks of at most ~800 characters continued with "
-        "append=true (a giant reply truncates before the tool call "
-        "lands); run Python code with the bash tool for binary files, "
-        "never `touch` empty files, never paste code in your reply. "
-        "Then zip the individual files listed explicitly, NOT the "
-        "folder containing the zip itself. Verify with `unzip -l` "
-        "before your next summary; only reply without a tool call "
-        "once that check lists the files."
+        f"Not done: your deliverable at {path} is unusable: {why}. "
+        "The harness checks the zip's contents, not your summary. "
+        "Do not summarise yet -- build it for real, in small steps: "
+        "inspect templates/ and the governing documents first, then "
+        "one file per turn, write_file chunks of at most ~800 "
+        "characters continued with append=true (a giant reply "
+        "truncates before the tool call lands), absolute paths "
+        "only; run Python code with the bash tool for binary files, "
+        "never `touch` empty files, never paste code in your reply, "
+        "no placeholder content. Then zip the individual files "
+        "listed explicitly, NOT the folder containing the zip "
+        "itself. Verify with `unzip -l` before your next summary: "
+        "every required file must be listed with non-zero size, "
+        "and paste that listing in the summary."
     )
 
 
@@ -1617,6 +1796,10 @@ async def solve(session: ple_bridge.Session) -> str:
     """
     model = choose_model()
     deliverable_path = _deliverable_path(session)
+    # Required files named in the instruction (run #16 content
+    # gate): parsed once, matched against the zip's real entries
+    # at every checkpoint check and done-claim.
+    required_files = _required_files(session.instruction or "")
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM.format(workdir=session.workdir)},
         {"role": "user", "content": session.instruction},
@@ -1684,14 +1867,19 @@ async def solve(session: ple_bridge.Session) -> str:
         undone or unexported), while a normal return lets the kit
         score and export the checkpoint deliverable.
         """
-        status = await _check_deliverable(session, deliverable_path)
+        status, detail = await _check_deliverable(
+            session, deliverable_path, required_files
+        )
         await session.log(
             f"graceful stop: {reason}; turns={turns} attempts={attempts} "
             f"charged_tokens={charged_tokens} deliverable={status}"
+            + (f" ({detail})" if detail else "")
         )
         summary = (
             f"Run stopped early: {reason}. Deliverable at "
-            f"{deliverable_path} is {status} after {turns} turns."
+            f"{deliverable_path} is {status}"
+            + (f" ({detail})" if detail else "")
+            + f" after {turns} turns."
         )
         prior = session.final_message
         if prior and prior != "Nothing delivered yet.":
@@ -1721,12 +1909,16 @@ async def solve(session: ple_bridge.Session) -> str:
         if stage is not None and not wrap_up:
             if stage == "hard" and stage not in stage_fired:
                 stage_fired.add(stage)
-                status = await _check_deliverable(session, deliverable_path)
+                status, detail = await _check_deliverable(
+                    session, deliverable_path, required_files
+                )
                 progress.deliverable_status = status
+                progress.deliverable_detail = detail
                 await session.log(
                     f"budget stage {stage}: turns={turns} attempts={attempts} "
                     f"elapsed={elapsed:.0f}s charged_tokens={charged_tokens} "
                     f"deliverable={status}"
+                    + (f" ({detail})" if detail else "")
                 )
                 hard_stop = True
                 messages.append(
@@ -1744,10 +1936,15 @@ async def solve(session: ple_bridge.Session) -> str:
                 # Checked on disk EVERY turn from the checkpoint on
                 # (one exec, no model turn): run #14 heard the order
                 # once, it was trimmed, and exploration continued to
-                # turn 28. While the zip is missing the order repeats
-                # every request, updated in place at the tail.
-                status = await _check_deliverable(session, deliverable_path)
+                # turn 28. While the zip is missing -- or hollow /
+                # incomplete, run #16 -- the order repeats every
+                # request, updated in place at the tail, with the
+                # missing files named.
+                status, detail = await _check_deliverable(
+                    session, deliverable_path, required_files
+                )
                 progress.deliverable_status = status
+                progress.deliverable_detail = detail
                 if stage not in stage_fired:
                     stage_fired.add(stage)
                     await session.log(
@@ -1755,6 +1952,7 @@ async def solve(session: ple_bridge.Session) -> str:
                         f"attempts={attempts} elapsed={elapsed:.0f}s "
                         f"charged_tokens={charged_tokens} "
                         f"deliverable={status}"
+                        + (f" ({detail})" if detail else "")
                     )
                     if stage_message is not None and any(
                         m is stage_message for m in messages
@@ -1764,11 +1962,11 @@ async def solve(session: ple_bridge.Session) -> str:
                         "role": "user",
                         "content": (
                             _checkpoint_message(
-                                deliverable_path, status, turns
+                                deliverable_path, status, turns, detail
                             )
                             if stage == "checkpoint"
                             else _wrapup_message(
-                                deliverable_path, status, turns
+                                deliverable_path, status, turns, detail
                             )
                         ),
                     }
@@ -1784,7 +1982,7 @@ async def solve(session: ple_bridge.Session) -> str:
                     reminder_repeats += 1
                     text = _deliverable_reminder(
                         deliverable_path, status, turns, stage,
-                        reminder_repeats,
+                        reminder_repeats, detail,
                     )
                     if reminder_message is not None and any(
                         m is reminder_message for m in messages
@@ -2112,33 +2310,54 @@ async def solve(session: ple_bridge.Session) -> str:
             # a plan in prose (code pasted in markdown, never executed) and
             # the loop accepted it as the final answer after 1 tool call
             # total — no deliverable on disk, score 0.
-            if final_wrap or nudges == MAX_NUDGES:
+            if final_wrap:
                 return session.final_message
             if reply.text and not cut and tool_calls_made > 0:
-                # Deliverable guard (run #7): the model said "done" with
-                # a 0-byte submission.zip on disk and the verifier could
-                # not read it. Do not let a missing/empty/invalid
-                # deliverable into grading; give the model a chance to
-                # rebuild it first. An uncheckable result fails open --
-                # the guard must never brick a good run.
-                status = await _check_deliverable(session, deliverable_path)
+                # Done gate (runs #7, #16): the model said "done" --
+                # #7 with a 0-byte submission.zip, #16 with a zip of
+                # an empty folder (output/ + output/.keep) after 7
+                # requests. The zip's CONTENTS are checked before
+                # the summary is accepted: hollow/incomplete bounces
+                # back to work with the defect named, up to
+                # MAX_DELIVERABLE_NUDGES times (budget clocks behind
+                # that). Checked BEFORE the prose-nudge cap below:
+                # exhausted nudges must not wave a hollow zip into
+                # grading. An uncheckable result fails open -- the
+                # guard must never brick a good run.
+                status, detail = await _check_deliverable(
+                    session, deliverable_path, required_files
+                )
                 progress.deliverable_status = status
+                progress.deliverable_detail = detail
                 if status in ("ok", "ok_basic", "uncheckable"):
                     return session.final_message
                 if guard_nudges >= MAX_DELIVERABLE_NUDGES:
                     await session.log(
                         f"deliverable guard: {deliverable_path} is {status} "
-                        f"after {MAX_DELIVERABLE_NUDGES} nudges; ending run"
+                        + (f"({detail}) " if detail else "")
+                        + f"after {MAX_DELIVERABLE_NUDGES} nudges; ending run"
                     )
                     return session.final_message
                 guard_nudges += 1
+                await session.log(
+                    f"done gate bounce #{guard_nudges}: "
+                    f"deliverable={status}"
+                    + (f" ({detail})" if detail else "")
+                )
                 head = text
                 if reply.raw_message.get("content"):
                     messages.append(reply.raw_message)
                 messages.append(
-                    {"role": "user", "content": _deliverable_nudge(deliverable_path, status)}
+                    {
+                        "role": "user",
+                        "content": _deliverable_nudge(
+                            deliverable_path, status, detail
+                        ),
+                    }
                 )
                 continue
+            if nudges == MAX_NUDGES:
+                return session.final_message
             nudges, head = nudges + 1, text
             if reply.raw_message.get("content"):
                 messages.append(reply.raw_message)

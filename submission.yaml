@@ -43,16 +43,20 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # replies cut by the cap are continued by the harness nudge, so
 # capping costs turns, not work.) The harness defaults match; these
 # env values are what the evaluator applies.
-# REASONING_EFFORT (run #15): the harness used to send "high"; with
-# a 1536 output cap, gpt-oss reasoning ate the whole reply and 10
-# turns truncated before any tool call was emitted -- no file
-# written, score 0. "low" keeps reasoning to a few hundred tokens
-# so the tool call lands; arithmetic runs in code, not in-head. It
-# must stay explicit: the evaluation gateway defaults an omitted
-# reasoning level to "high" for gpt-oss (upstream docs/models.md),
-# which would restore the #15 failure in the final evaluation.
-# Raise it only together with MAX_OUTPUT_TOKENS.
+# REASONING_EFFORT (runs #15/#16): the harness used to send "high";
+# with a 1536 output cap, gpt-oss reasoning ate the whole reply and
+# 10 turns truncated before any tool call was emitted -- no file
+# written, score 0. "low" fixed that and #16 rushed instead:
+# placeholder script to a wrong relative path, empty folder zipped,
+# done after 7 requests. "medium" is the rebalance -- the harness
+# truncation correction catches cap overruns, charged tokens count
+# requested size either way, and shallow placeholder content is
+# what no content check can see. It must stay explicit: the
+# evaluation gateway defaults an omitted reasoning level to "high"
+# for gpt-oss (upstream docs/models.md), which would restore the
+# #15 failure in the final evaluation. Drop back to "low" only if
+# truncation returns.
 env:
   MAX_OUTPUT_TOKENS: "1536"
   PROMPT_TOKEN_BUDGET: "4200"
-  REASONING_EFFORT: "low"
+  REASONING_EFFORT: "medium"
