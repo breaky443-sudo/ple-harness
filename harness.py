@@ -152,6 +152,30 @@ Guardrails (from DESIGN.md stage B)
   requested size either way, and low's failure mode -- shallow
   placeholder work inside real files -- is the one no content check
   can see.
+* Quality gate (run #17: form complete, content placeholder --
+  29 turns, 37 attempts, charged 190k, all five required files
+  present, artifacts 1/29 usable, still 0: the DXF was empty
+  SECTIONs with zero entities, constraint_register.xlsx was a
+  renamed CSV with invented values, the PDF was one placeholder
+  page, design_basis.md generic template prose; only the
+  schedule was a real xlsx). The content check now also
+  format-checks each required file with container stdlib only
+  (real xlsx zip structure + worksheet cells, DXF ENTITIES
+  entity count, extractable PDF text, md/csv/json floors --
+  conservative, placeholder-only) and reports "placeholder"
+  with each bad file and reason named; placeholder rides the
+  reminder and bounces done-claims like hollow/incomplete.
+  The workflow order flips to extraction-first (governing
+  documents/templates into a notes file with values + sources
+  before any deliverable is written; invented values score 0),
+  the progress state tracks whether extraction notes exist,
+  and reasoning effort is staged for gpt-oss: "high" while
+  exploring/extracting (short inspection calls, quality is
+  decided there), "medium" from the checkpoint on (writing
+  chunks, where truncation burns attempts -- run #17 already
+  spent 37 attempts/190k at medium, so flat "high" risks
+  never finishing; REASONING_EFFORT=auto selects the staging,
+  a flat level still overrides).
 * Behaviour layer (run #14: first clean completion -- 30 turns, zero
   429s -- still scored 0 because the deliverable never existed; the
   model re-ran ls/mkdir/read_task.md all run, ignored the checkpoint
@@ -315,47 +339,49 @@ BAD_TOOL_JSON = re.compile(
     r"|invalid JSON[^.]{0,60}tool call",
     re.I,
 )
-def _reasoning_effort() -> str | None:
+def _reasoning_effort(stage: str | None = None) -> str | None:
     """Reasoning level to send explicitly, or None to omit the field.
 
     Run #15 is why this exists: the harness sent reasoning_effort=
-    "high" (the old default below) with a 1536-token output cap, and
-    from the checkpoint on almost every reply burned the whole cap
-    on reasoning and was truncated before any tool call was emitted
-    -- 10 tool-less truncated turns, no file ever written, score 0.
+    "high" with a 1536-token output cap, and from the checkpoint
+    on almost every reply burned the whole cap on reasoning and
+    was truncated before any tool call was emitted -- 10
+    tool-less truncated turns, no file ever written, score 0.
     Reasoning tokens count against max_completion_tokens for
     gpt-oss, so at this cap the effort level IS the truncation
-    budget. Run #16 then showed the other end: "low" fixed the
-    truncation and the model rushed -- one read of task.md, no
-    look at templates/library, a placeholder script written to a
-    wrong relative path, an empty folder zipped, done after 7
-    requests and 44k charged tokens. "medium" is the rebalance:
-    the truncation correction now catches replies that overrun
-    the cap (discard + small-step order, bounded by the budget
-    clocks), so medium's worst case is a wasted attempt, while
-    low's worst case -- shallow placeholder content inside real
-    files -- is invisible to the deliverable content gate.
-    Charged tokens count requested size (prompt + cap) either
-    way, so medium costs no more quota per attempt; #16 spent
-    44k of the 200k day, the headroom is there.
-    The value must be sent EXPLICITLY for gpt-oss: upstream
-    docs/models.md says the evaluation gateway defaults an omitted
-    reasoning level to the model's highest ("high" for gpt-oss),
-    so omitting the field would silently restore the #15 failure
-    in the final evaluation; low/medium/high are gpt-oss-native
-    levels, legal on google-cloud/gpt-oss-120b. REASONING_EFFORT
-    overrides (submission.yaml sets "medium" so the choice is
-    visible where the evaluator reads it; if truncation returns,
-    drop it back to "low" -- the content gate still forces real
-    files either way). "off"/"none" omits the field -- only for
-    endpoints that reject it, never for gpt-oss.
+    budget. Run #16 showed the other end: "low" fixed the
+    truncation and the model rushed a placeholder empty-folder
+    zip. Run #17 at flat "medium" produced all five files with
+    placeholder content and invented values (29 turns, 37
+    attempts, charged 190k): form was forced by the gates,
+    substance was not. So effort is now STAGED for gpt-oss:
+    "high" while exploring/extracting (stage None/"explore" --
+    inspection calls are short, truncation risk is low, and
+    extraction quality decides the score), "medium" from the
+    checkpoint on (writing chunks, where a truncated reply
+    burns one of ~34 daily attempts and #17 already spent 37).
+    Flat "high" was rejected for exactly that attempt burn;
+    the truncation correction, placeholder format gate and
+    done gate bound the staged version's worst case. Charged
+    tokens count requested size either way, so staging costs
+    no extra quota per attempt. REASONING_EFFORT overrides:
+    a flat level (low/medium/high) applies all run, "auto"
+    selects the staging (submission.yaml sets "auto" so the
+    choice is visible where the evaluator reads it), and
+    "off"/"none" omits the field -- only for endpoints that
+    reject it, never for gpt-oss: upstream docs/models.md says
+    the evaluation gateway defaults an omitted reasoning level
+    to the model's highest ("high" for gpt-oss), so omitting
+    it would silently restore flat-high in the final
+    evaluation. low/medium/high are gpt-oss-native levels,
+    legal on google-cloud/gpt-oss-120b.
     """
     env = os.environ.get("REASONING_EFFORT", "").strip().lower()
-    if env:
+    if env and env != "auto":
         return None if env in ("off", "none") else env
     model = MODEL.lower()
     if "gpt-oss" in model:
-        return "medium"
+        return "high" if stage in (None, "explore") else "medium"
     if any(m in model for m in ("claude", "glm", "gpt-6", "deepseek-v4")):
         return "max"
     return "high"
@@ -664,9 +690,13 @@ def _checkpoint_message(
         f"-- only {path} is graded) and verify with `unzip -l`: "
         "every required file must be listed with non-zero size, "
         "or you are not done. "
-        "Approximate beats missing. Then improve in place, "
-        "re-zipping after each change. This order repeats every "
-        "turn until the zip contains the real files."
+        "Use only values extracted from the governing documents "
+        "(your notes file) -- invented values, renamed-CSV "
+        "spreadsheets, empty drawings and placeholder PDFs are "
+        "format-checked and bounce. Approximate beats missing. "
+        "Then improve in place, re-zipping after each change. "
+        "This order repeats every turn until the zip contains "
+        "the real files."
     )
 
 
@@ -792,6 +822,11 @@ class ProgressState:
         self.deliverable_detail = ""
         self.stage = "explore"
         self.generation = 0  # bumped by every write_file
+        # Extraction-first (run #17: files written from invented
+        # values, governing documents never mined). True once a
+        # notes/extract file is written; rendered every turn so
+        # trimming cannot erase whether extraction happened.
+        self.extracted = False
         # key -> [label, count, last turn, result snippet]
         self.actions: dict[tuple, list[Any]] = {}
         self.files_written: list[str] = []
@@ -815,17 +850,28 @@ class ProgressState:
             path = str(_call_args(call).get("path", ""))
             if path and path not in self.files_written:
                 self.files_written.append(path)
+            base = os.path.basename(path).lower()
+            if any(w in base for w in ("note", "extract", "values")):
+                self.extracted = True
+        elif call.get("name") == "bash":
+            command = str(_call_args(call).get("command", "")).lower()
+            if ("note" in command or "extract" in command) and (
+                ">" in command or "tee" in command
+            ):
+                self.extracted = True
 
     def render(self, turns: int) -> str:
         # Capped hard (run #15: state + reminder + checkpoint order
         # pushed the prompt estimate to ~4632 against a 4200
         # budget, and the trimmer cannot cut fixed costs, so
-        # history room vanished and charged size grew ~10%). Last
-        # 10 actions, short labels, deliverable path named once.
+        # history room vanished and charged size grew ~10%; run
+        # #17 charged 190k, so caps tightened again: last 8
+        # actions, shorter labels, path named once -- the saved
+        # tokens fund the extraction line below).
         out_dir = os.path.dirname(self.deliverable_path) or "."
         done = "; ".join(
-            _shorten(label, 70) + (f" x{count}" if count > 1 else "")
-            for label, count, _turn, _snip in list(self.actions.values())[-10:]
+            _shorten(label, 60) + (f" x{count}" if count > 1 else "")
+            for label, count, _turn, _snip in list(self.actions.values())[-8:]
         ) or "nothing yet"
         files = ", ".join(
             _shorten(p, 50) for p in self.files_written[-6:]
@@ -835,16 +881,22 @@ class ProgressState:
                 "Next: improve the files in place, re-zip + verify "
                 "after every change."
             )
+        elif not self.extracted and self.stage == "explore":
+            nxt = (
+                "Next: EXTRACT first -- mine governing documents "
+                "and templates into a notes file (every key value "
+                "+ its source document/clause), then write "
+                f"deliverables into {out_dir}/ from those values."
+            )
         else:
             nxt = (
                 f"Next: write deliverable files into {out_dir}/ in "
                 "small write_file chunks (append=true), one file "
-                "per turn, absolute paths only, then zip + "
-                "`unzip -l` verify every required file is listed "
-                "non-zero."
+                "per turn, absolute paths only, real extracted "
+                "values only, then zip + `unzip -l` verify."
             )
         detail = (
-            f" ({_shorten(self.deliverable_detail, 120)})"
+            f" ({_shorten(self.deliverable_detail, 100)})"
             if self.deliverable_detail
             and self.deliverable_status not in ("ok", "ok_basic")
             else ""
@@ -856,7 +908,9 @@ class ProgressState:
             f"{self.deliverable_path}: {self.deliverable_status}{detail} "
             "(only this zip is graded).\n"
             f"Already done -- do NOT repeat: {done}.\n"
-            f"Files written: {files}.\n{nxt}"
+            f"Files written: {files}. Extracted values: "
+            f"{'notes written' if self.extracted else 'NOT yet'}.\n"
+            f"{nxt}"
         )
 
 
@@ -941,8 +995,9 @@ def _deliverable_reminder(
     state = f"{status} ({detail})" if detail else status
     return (
         f"{stage.upper()} REMINDER #{repeats} ({turns} turns used): "
-        f"{path} is still {state} -- only this zip is graded and "
-        "attempts are nearly spent. Small steps, no exploration: "
+        f"{path} is still {state} -- only this zip is graded. "
+        "Real extracted values only; fake formats bounce. "
+        "Small steps, no exploration: "
         "THIS turn emit one write_file call with the first ~800 "
         f"characters of the first deliverable file into {out_dir}/ "
         "(best values you have; approximate beats missing; "
@@ -966,11 +1021,9 @@ SYSTEM = (
     "You are an expert engineer working on a task in a Linux container with "
     "no internet access. Your tools act inside that container and bash starts "
     "in {workdir}. The instruction above already contains the full task "
-    "specification -- do not re-read task.md, it only wastes a turn and "
-    "context; pull a specific section with grep/sed if you must. Plan "
-    "before you explore: decide what the deliverables are and what inputs "
-    "each needs, then batch independent inspections into ONE bash command "
-    "that prints compact summaries instead of one call per file. A "
+    "specification -- do not re-read task.md; grep/sed a section if "
+    "you must. Plan first, then batch independent inspections into "
+    "ONE bash command printing compact summaries. A "
     "harness progress-state block after the instruction lists what you "
     "have already done -- trust it over your memory, never repeat a "
     "done step (repeat inspections are blocked, not executed), and if "
@@ -979,19 +1032,26 @@ SYSTEM = (
     "binary files use bash with Python instead (openpyxl for .xlsx, ezdxf "
     "for .dxf) and print a compact summary -- tool output is clipped and "
     "context is scarce. "
-    "Keep every tool call's arguments short (aim under ~1000 characters): "
-    "one compact command or one small chunk of content per call -- long "
-    "arguments with nested quotes and heredocs risk being rejected as "
-    "invalid JSON before they run, and an over-long call is cut off "
-    "mid-argument by the reply cap. Build large files in pieces: "
+    "Keep tool arguments short (~1000 characters): long arguments "
+    "risk invalid-JSON rejection and mid-argument truncation. "
+    "Build large files in pieces: "
     "write_file with at most ~800 characters, then write_file "
     "append=true for each next chunk (or a short script that "
     "generates the content). Always use absolute paths in tool calls "
     "and scripts: bash starts in the workdir above, so a relative "
     "path like output/... writes to the wrong folder and the "
     "deliverable zip stays empty (run #16 scored 0 exactly this way). "
-    "Inspect templates/ and the governing documents before writing "
-    "deliverables -- placeholder content scores 0. "
+    "Extraction first, writing second: before any deliverable, mine "
+    "the governing documents and templates/ and write a notes file "
+    "(absolute path, e.g. {workdir}/notes.md) listing every key "
+    "value, clause and template structure you will use, each with "
+    "its source document/clause; then generate each deliverable "
+    "from those extracted values by code. Every number in a "
+    "deliverable must trace to your notes -- invented values, a "
+    "CSV renamed .xlsx, an empty DXF and a placeholder PDF all "
+    "score 0, and the harness format-checks every required file "
+    "(real xlsx structure, DXF entities, extractable PDF text) "
+    "and bounces fakes back to you. "
     "Do all arithmetic by running code, never in your head. Turns are "
     "scarce and rate-limited: write a first complete version of each "
     "deliverable early (by turn 10 at the latest) exactly where and in "
@@ -1182,13 +1242,16 @@ class OpenAIModel:
         # be made in one place, with the session deadline in view.
         self._client = AsyncOpenAI(max_retries=0, timeout=1800)
         self._model = MODEL
-        # Explicit reasoning level (run #15: "high" + 1536 cap =
-        # reasoning ate the whole reply, tool call never emitted;
-        # run #16: "low" rushed a placeholder). See
-        # _reasoning_effort: gpt-oss defaults to "medium" here and
-        # the field is never omitted for it, because the evaluation
-        # gateway defaults an omitted level back to "high".
-        self._effort = _reasoning_effort()
+        # Explicit reasoning level, staged for gpt-oss (run #15:
+        # flat "high" ate the 1536 cap; #16 "low" rushed; #17
+        # flat "medium" placeholder content). See
+        # _reasoning_effort; solve() calls set_stage() as budget
+        # stages advance. Never omitted for gpt-oss: the
+        # evaluation gateway defaults an omitted level to "high".
+        self._effort = _reasoning_effort("explore")
+
+    def set_stage(self, stage: str) -> None:
+        self._effort = _reasoning_effort(stage)
 
     def _mark_cache(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Claude only caches a prefix at explicit breakpoints; mark two."""
@@ -1671,18 +1734,120 @@ def _required_files(instruction: str) -> list[str]:
 # held exactly `output/` + `output/.keep` and passed the old
 # namelist-non-empty check. Required files match by basename,
 # case-insensitive, and must themselves be real (a 0-byte
-# lateral_schedule.xlsx counts as missing). Any crash exits
-# nonzero and the shell reports INVALID.
+# lateral_schedule.xlsx counts as missing). Format/substance
+# gate (run #17: all five files present, still 0 -- empty-section
+# DXF with zero entities, constraint_register.xlsx a renamed CSV
+# with invented values, one placeholder PDF page, generic md):
+# each required file (or every real file when no required list
+# parsed) is checked by extension with stdlib only, thresholds
+# deliberately conservative -- they catch obvious placeholders,
+# not judge quality: .xlsx/.xlsm must be a real zip holding
+# xl/workbook.xml plus worksheets with >= 8 cells total (a
+# renamed CSV has no PK structure); .docx word/document.xml
+# with >= 300 chars of text; .pptx >= 1 slide; .dxf >= 3
+# ENTITIES-section entities (binary DXF passes on its header --
+# unscannable here, do not false-kill); .pdf %PDF header plus
+# >= 300 chars of extractable text (Flate/ASCII85 streams,
+# parenthesised Tj/TJ strings; a >= 20 KB pdf passes on size --
+# figure-heavy reports extract little text); .md/.txt >= 800
+# chars; .csv/.tsv >= 4 non-empty lines; .json must parse
+# non-empty; .svg/.html/.xml >= 500 chars; images magic bytes.
+# Failures report PLACEHOLDER with each file + reason named.
+# Any crash exits nonzero and the shell reports INVALID.
 _ZIP_CHECK_SCRIPT = (
-    "import os,sys,zipfile\n"
+    "import base64,io,json,os,re,sys,zipfile,zlib\n"
     "z=zipfile.ZipFile(sys.argv[1])\n"
     "bad=z.testzip()\n"
     "infos=z.infolist()\n"
     "real=[i for i in infos if not i.is_dir() and i.file_size>0 "
     "and os.path.basename(i.filename) not in ('.keep','.gitkeep')]\n"
     "req=[r for r in sys.argv[2].split(',') if r]\n"
-    "have={os.path.basename(i.filename).lower() for i in real}\n"
-    "missing=[r for r in req if r.lower() not in have]\n"
+    "by={os.path.basename(i.filename).lower():i for i in real}\n"
+    "missing=[r for r in req if r.lower() not in by]\n"
+    "ENT={'LINE','LWPOLYLINE','POLYLINE','TEXT','MTEXT','CIRCLE',"
+    "'ARC','INSERT','HATCH','DIMENSION','POINT','SPLINE','ELLIPSE',"
+    "'SOLID','3DFACE','LEADER','MLINE'}\n"
+    "def pdftext(d):\n"
+    "    total=0\n"
+    "    for m in re.finditer(rb'stream\\r?\\n(.*?)endstream',d,re.S):\n"
+    "        raw=m.group(1).strip()\n"
+    "        dec=None\n"
+    "        for cand in (raw,):\n"
+    "            try:\n"
+    "                dec=zlib.decompress(cand);break\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "        if dec is None:\n"
+    "            try:\n"
+    "                dec=zlib.decompress(base64.a85decode(raw,adobe=True))\n"
+    "            except Exception:\n"
+    "                dec=raw\n"
+    "        for t in re.findall(rb'\\(([^)]*)\\)',dec):\n"
+    "            total+=len(t)\n"
+    "    return total\n"
+    "def check(name,d):\n"
+    "    ext=os.path.splitext(name.lower())[1]\n"
+    "    if ext in ('.xlsx','.xlsm'):\n"
+    "        if d[:2]!=b'PK': return 'not a real xlsx (no zip structure)'\n"
+    "        try: zz=zipfile.ZipFile(io.BytesIO(d))\n"
+    "        except Exception: return 'xlsx zip unreadable'\n"
+    "        names=zz.namelist()\n"
+    "        sheets=[n for n in names if n.startswith('xl/worksheets/')"
+    " and n.endswith('.xml')]\n"
+    "        if 'xl/workbook.xml' not in names or not sheets:\n"
+    "            return 'xlsx missing workbook/worksheets'\n"
+    "        cells=sum(zz.read(n).count(b'<c ')+zz.read(n).count(b'<c>')"
+    " for n in sheets)\n"
+    "        if cells<8: return 'xlsx only '+str(cells)+' cells (<8)'\n"
+    "    elif ext=='.docx':\n"
+    "        if d[:2]!=b'PK': return 'not a real docx (no zip structure)'\n"
+    "        try: zz=zipfile.ZipFile(io.BytesIO(d))\n"
+    "        except Exception: return 'docx zip unreadable'\n"
+    "        if 'word/document.xml' not in zz.namelist():\n"
+    "            return 'docx missing document.xml'\n"
+    "        txt=re.sub(rb'<[^>]+>',b'',zz.read('word/document.xml'))\n"
+    "        if len(txt)<300: return 'docx text '+str(len(txt))+' chars (<300)'\n"
+    "    elif ext=='.pptx':\n"
+    "        if d[:2]!=b'PK': return 'not a real pptx (no zip structure)'\n"
+    "        try: zz=zipfile.ZipFile(io.BytesIO(d))\n"
+    "        except Exception: return 'pptx zip unreadable'\n"
+    "        if not [n for n in zz.namelist() if n.startswith('ppt/slides/slide')]:\n"
+    "            return 'pptx has no slides'\n"
+    "    elif ext=='.dxf':\n"
+    "        if d[:18]==b'AutoCAD Binary DXF': return None\n"
+    "        lines=[ln.strip() for ln in d.decode('utf-8','ignore').splitlines()]\n"
+    "        n=0;inside=False\n"
+    "        for i,ln in enumerate(lines):\n"
+    "            if ln=='ENTITIES': inside=True\n"
+    "            elif inside and ln=='ENDSEC': break\n"
+    "            elif inside and ln in ENT: n+=1\n"
+    "        if n<3: return 'dxf only '+str(n)+' entities (<3)'\n"
+    "    elif ext=='.pdf':\n"
+    "        if d[:4]!=b'%PDF': return 'not a real pdf (no %PDF header)'\n"
+    "        t=pdftext(d)\n"
+    "        if t<300 and len(d)<20000:\n"
+    "            return 'pdf only ~'+str(t)+' chars text (<300)'\n"
+    "    elif ext in ('.md','.txt'):\n"
+    "        if len(d)<800: return 'only '+str(len(d))+' bytes (<800)'\n"
+    "    elif ext in ('.csv','.tsv'):\n"
+    "        rows=[ln for ln in d.decode('utf-8','ignore').splitlines() if ln.strip()]\n"
+    "        if len(rows)<4: return 'only '+str(len(rows))+' rows (<4)'\n"
+    "    elif ext=='.json':\n"
+    "        try: v=json.loads(d.decode('utf-8','ignore'))\n"
+    "        except Exception: return 'json does not parse'\n"
+    "        if not v: return 'json is empty'\n"
+    "    elif ext in ('.svg','.html','.xml'):\n"
+    "        if len(d)<500: return 'only '+str(len(d))+' bytes (<500)'\n"
+    "    elif ext=='.png':\n"
+    "        if d[:8]!=bytes([137,80,78,71,13,10,26,10]): return 'not a real png'\n"
+    "    elif ext in ('.jpg','.jpeg'):\n"
+    "        if d[:3]!=bytes([255,216,255]): return 'not a real jpeg'\n"
+    "    return None\n"
+    "targets=[by[r.lower()] for r in req if r.lower() in by] if req else real\n"
+    "badfiles=[]\n"
+    "for i in targets:\n"
+    "    why=check(os.path.basename(i.filename),z.read(i.filename))\n"
+    "    if why: badfiles.append(os.path.basename(i.filename)+': '+why)\n"
     "if bad is not None:\n"
     "    print('INVALID corrupt entry '+bad)\n"
     "elif not real:\n"
@@ -1690,6 +1855,8 @@ _ZIP_CHECK_SCRIPT = (
     "(', '.join(i.filename for i in infos[:6]) or 'none'))\n"
     "elif missing:\n"
     "    print('INCOMPLETE missing: '+', '.join(missing))\n"
+    "elif badfiles:\n"
+    "    print('PLACEHOLDER '+'; '.join(badfiles))\n"
     "else:\n"
     "    print('OK '+str(len(real))+' files')\n"
 )
@@ -1703,7 +1870,7 @@ async def _check_deliverable(
     """Check the deliverable on disk: (status, detail).
 
     Status is one of ok / ok_basic / missing / empty / hollow /
-    incomplete / invalid / uncheckable. Content, not just
+    incomplete / placeholder / invalid / uncheckable. Content, not just
     existence (run #16): hollow = zip opens but holds no real file
     (only directories, .keep placeholders, 0-byte entries);
     incomplete = real files exist but required ones named in the
@@ -1740,9 +1907,9 @@ async def _check_deliverable(
     status = status.upper()
     if status in (
         "OK", "OK_BASIC", "MISSING", "EMPTY",
-        "HOLLOW", "INCOMPLETE", "INVALID",
+        "HOLLOW", "INCOMPLETE", "PLACEHOLDER", "INVALID",
     ):
-        return status.lower(), detail.strip()[:200]
+        return status.lower(), detail.strip()[:320]
     return "uncheckable", ""
 
 
@@ -1765,6 +1932,15 @@ def _deliverable_nudge(path: str, status: str, detail: str = "") -> str:
             "required files are missing from the zip"
             + (f" ({detail})" if detail else "")
         ),
+        "placeholder": (
+            "files in the zip fail format/substance checks"
+            + (f" ({detail})" if detail else "")
+            + " -- renamed files, empty drawings and placeholder "
+            "pages grade 0; rebuild each named file for real "
+            "(openpyxl for .xlsx, ezdxf entities for .dxf, a "
+            "real text-bearing PDF) from values extracted from "
+            "the governing documents"
+        ),
     }.get(status, "the file could not be verified")
     return (
         f"Not done: your deliverable at {path} is unusable: {why}. "
@@ -1776,7 +1952,7 @@ def _deliverable_nudge(path: str, status: str, detail: str = "") -> str:
         "truncates before the tool call lands), absolute paths "
         "only; run Python code with the bash tool for binary files, "
         "never `touch` empty files, never paste code in your reply, "
-        "no placeholder content. Then zip the individual files "
+        "no placeholder content -- extract the real values from the "        "governing documents into notes first, every number "        "traced to its source. Then zip the individual files "
         "listed explicitly, NOT the folder containing the zip "
         "itself. Verify with `unzip -l` before your next summary: "
         "every required file must be listed with non-zero size, "
@@ -2025,6 +2201,12 @@ async def solve(session: ple_bridge.Session) -> str:
                 }
             )
         final_wrap = wrap_up or hard_stop
+        # Staged reasoning effort (run #17): high while exploring/
+        # extracting, medium once writing. Stub/scripted models
+        # have no set_stage and are skipped.
+        set_stage = getattr(model, "set_stage", None)
+        if set_stage is not None:
+            set_stage(progress.stage)
         state_message["content"] = progress.render(turns)
         # Keep the prompt under budget: Groq rejects a single request
         # whose prompt + max_completion_tokens exceeds 8,000 with 413
