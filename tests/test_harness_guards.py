@@ -74,7 +74,16 @@ Covers the two failures that cost dev-run #6 its score:
   (hollow = no real file, incomplete = required files named in
   the instruction missing), hollow/incomplete keeps the reminder
   riding and bounces done-claims back to work (done gate, capped),
-  and effort is rebalanced to "medium".
+  and effort is rebalanced to "medium";
+* the quality gate (run #17): form complete, content placeholder
+  -- empty-section DXF, renamed-CSV xlsx with invented values,
+  one placeholder PDF page, generic md; still 0. Required files
+  are format-checked (real xlsx structure + cells, DXF entities,
+  extractable PDF text, md/csv/json floors) and reported
+  "placeholder" with file + reason; the workflow flips to
+  extraction-first (notes with values + sources before writing,
+  progress state tracks it) and reasoning effort is staged
+  (high exploring/extracting, medium writing).
 """
 
 import asyncio
@@ -680,6 +689,9 @@ class DeliverableGuardTests(unittest.IsolatedAsyncioTestCase):
              "entries: output/, output/.keep"),
             ("INCOMPLETE missing: a.xlsx, b.pdf\n", "incomplete",
              "missing: a.xlsx, b.pdf"),
+            ("PLACEHOLDER a.xlsx: not a real xlsx (no zip structure)\n",
+             "placeholder",
+             "a.xlsx: not a real xlsx (no zip structure)"),
             ("INVALID\n", "invalid", ""),
             ("garbage\n", "uncheckable", ""),
         ]:
@@ -1157,6 +1169,13 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("absolute paths", harness.SYSTEM)
         self.assertIn("templates/", harness.SYSTEM)
         self.assertIn("unzip -l", harness.SYSTEM)
+        # Run #17: extraction first, invented values / fake
+        # formats score 0 and are format-checked.
+        self.assertIn("Extraction first", harness.SYSTEM)
+        self.assertIn("notes file", harness.SYSTEM)
+        self.assertIn("invented values", harness.SYSTEM)
+        self.assertIn("renamed .xlsx", harness.SYSTEM)
+        self.assertIn("format-checks", harness.SYSTEM)
 
 
 
@@ -1635,10 +1654,10 @@ class ContentGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("diaphragm_plan.dxf", out)
             self.assertIn("design_basis.md", out)
             self.assertNotIn("lateral_schedule.xlsx", out)
-            # All five real, nested under output/: ok.
+            # All five real-shaped, nested under output/: ok.
             with zipfile.ZipFile(path, "w") as z:
-                for name in self.REQUIRED:
-                    z.writestr(f"output/{name}", b"x" * 50)
+                for name, data in _good_shapes().items():
+                    z.writestr(f"output/{name}", data)
             self.assertEqual(check(path, self.REQUIRED), (0, "OK 5 files"))
             # No required list: any real file passes, hollow does not.
             self.assertEqual(check(path, []), (0, "OK 5 files"))
@@ -1714,6 +1733,162 @@ class ContentGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any("done gate bounce #1" in log for log in session.logs)
         )
+
+
+def _xlsx_bytes(cells: int = 12) -> bytes:
+    """Minimal real xlsx: workbook + one worksheet with cells."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    sheet = "".join(
+        f'<c r="A{i}"><v>{i}</v></c>' for i in range(1, cells + 1)
+    )
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("xl/workbook.xml", "<workbook/>")
+        z.writestr(
+            "xl/worksheets/sheet1.xml",
+            f"<worksheet><sheetData><row>{sheet}</row></sheetData>"
+            "</worksheet>",
+        )
+    return buf.getvalue()
+
+
+def _pdf_bytes(lines: int = 20) -> bytes:
+    """Minimal real PDF: FlateDecode stream with Tj text."""
+    import zlib
+
+    content = "BT " + " ".join(
+        f"(Calculation line {i} value {i * 3}.5 kip) Tj T*"
+        for i in range(lines)
+    ) + " ET"
+    stream = zlib.compress(content.encode())
+    return (
+        b"%PDF-1.4\n1 0 obj<</Length " + str(len(stream)).encode()
+        + b"/Filter/FlateDecode>>stream\n" + stream
+        + b"\nendstream endobj\n%%EOF"
+    )
+
+
+def _good_shapes() -> dict[str, bytes]:
+    dxf = "0\nSECTION\n2\nENTITIES\n" + "".join(
+        f"0\nLINE\n8\nL{i}\n10\n{i}.0\n20\n0.0\n11\n{i + 1}.0\n21\n1.0\n"
+        for i in range(5)
+    ) + "0\nENDSEC\n0\nEOF\n"
+    return {
+        "lateral_schedule.xlsx": _xlsx_bytes(),
+        "diaphragm_plan.dxf": dxf.encode(),
+        "constraint_register.xlsx": _xlsx_bytes(),
+        "calculations.pdf": _pdf_bytes(),
+        "design_basis.md": ("# Basis\n" + "Value 12.5 kip/in per clause 3.4.\n" * 40).encode(),
+    }
+
+
+class QualityGateTests(unittest.IsolatedAsyncioTestCase):
+    """Run #17: form complete, placeholder content, still 0."""
+
+    REQUIRED = ContentGateTests.REQUIRED
+
+    def _check(self, files: dict[str, bytes]) -> str:
+        import subprocess
+        import tempfile
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "submission.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, data in files.items():
+                    z.writestr(name, data)
+            run = subprocess.run(
+                [sys.executable, "-c", harness._ZIP_CHECK_SCRIPT,
+                 path, ",".join(self.REQUIRED)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return run.stdout.strip()
+
+    def test_run17_shapes_are_placeholder_named(self) -> None:
+        files = _good_shapes()
+        # Run #17 exactly: empty-section DXF (149 B, zero
+        # entities), constraint_register.xlsx = renamed CSV with
+        # invented values, one placeholder PDF page (~83 chars
+        # of text). Real xlsx + long md pass.
+        files["diaphragm_plan.dxf"] = (
+            b"0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nSECTION\n2\n"
+            b"TABLES\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n0\n"
+            b"ENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n"
+        )
+        files["constraint_register.xlsx"] = (
+            b"Document,Clause,Requirement,Value,Units,Items\n"
+            b"SpecDoc1,1.2,Stiffness,500,kip/in,DeckZones\n"
+            b"SpecDoc2,3.4,Load,200,plf,ShearWalls\n"
+        )
+        files["calculations.pdf"] = _pdf_bytes(lines=1)
+        out = self._check(files)
+        self.assertTrue(out.startswith("PLACEHOLDER "), out)
+        self.assertIn("diaphragm_plan.dxf: dxf only 0 entities", out)
+        self.assertIn(
+            "constraint_register.xlsx: not a real xlsx", out)
+        self.assertIn("calculations.pdf: pdf only", out)
+        self.assertNotIn("lateral_schedule.xlsx", out)
+        self.assertNotIn("design_basis.md", out)
+
+    def test_good_shapes_pass_and_floors_are_conservative(self) -> None:
+        self.assertEqual(self._check(_good_shapes()), "OK 5 files")
+        # Short md / thin xlsx are placeholders; binary DXF and
+        # a large figure-heavy PDF are not false-killed.
+        files = _good_shapes()
+        files["design_basis.md"] = b"# Basis\nGeneric prose.\n"
+        self.assertIn("design_basis.md", self._check(files))
+        files = _good_shapes()
+        files["lateral_schedule.xlsx"] = _xlsx_bytes(cells=3)
+        self.assertIn("only 3 cells", self._check(files))
+        files = _good_shapes()
+        files["diaphragm_plan.dxf"] = b"AutoCAD Binary DXF\x00\x01"
+        files["calculations.pdf"] = b"%PDF-1.4\n" + b"x" * 21000
+        self.assertEqual(self._check(files), "OK 5 files")
+
+    async def test_placeholder_done_claim_bounced_then_ok(self) -> None:
+        model = ScriptedModel(
+            [
+                _tool_reply("zip -r output/submission.zip output"),
+                _reply("Done, all five files."),
+                _tool_reply("python3 rebuild.py"),
+                _reply("Done, rebuilt for real."),
+            ]
+        )
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        self.addCleanup(lambda: setattr(harness, "choose_model", old))
+        session = FakeSession()
+        session.instruction = f"Write your deliverable to `{DELIVERABLE}`."
+        session.exec_outputs = [
+            "ok\n",
+            "PLACEHOLDER constraint_register.xlsx: not a real "
+            "xlsx (no zip structure)\n",
+            "ok\n",
+            "OK 5 files\n",
+        ]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertIn("Done, rebuilt for real.", final)
+        bounce = model.seen_messages[2][-1]["content"]
+        self.assertIn("format/substance checks", bounce)
+        self.assertIn("constraint_register.xlsx", bounce)
+        self.assertIn("extracted from the governing documents", bounce)
+
+    def test_progress_state_tracks_extraction(self) -> None:
+        state = harness.ProgressState(DELIVERABLE)
+        self.assertIn("Extracted values: NOT yet", state.render(0))
+        self.assertIn("EXTRACT first", state.render(0))
+        state.record(
+            ("write_file", "/app/notes.md", 1, 10),
+            "write_file .../notes.md", 1, "ok",
+            {"name": "write_file",
+             "arguments": json.dumps(
+                 {"path": "/app/notes.md", "content": "x"})},
+        )
+        self.assertTrue(state.extracted)
+        self.assertIn("Extracted values: notes written", state.render(1))
 
 
 class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -1792,7 +1967,7 @@ class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Truncated again (4 in a row)", escalations[0]["content"])
         self.assertIn("ONLY one tool call", escalations[0]["content"])
 
-    async def test_reasoning_effort_medium_env_override_and_off(self) -> None:
+    async def test_reasoning_effort_staged_env_override_and_off(self) -> None:
         chunks = [
             FakeChunk([_choice(_delta("hi"), finish="stop")]),
             FakeChunk(
@@ -1808,10 +1983,13 @@ class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
         harness.MODEL = "gpt-oss-120b"
         try:
             for env_value, expected in (
-                # gpt-oss default: "medium" -- never "high" (#15
-                # truncation), no longer "low" (#16 rushed).
-                (None, "medium"),
-                ("low", "low"),
+                # gpt-oss default/auto: staged -- "high" while
+                # exploring/extracting (model starts there),
+                # "medium" once writing (#17 placeholder content
+                # at flat medium; flat high burns attempts).
+                (None, "high"),
+                ("auto", "high"),
+                ("low", "low"),  # flat override wins all run
                 ("off", None),  # field omitted entirely
             ):
                 if env_value is None:
@@ -1834,6 +2012,24 @@ class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("reasoning_effort", seen[0])
                 else:
                     self.assertEqual(seen[0]["reasoning_effort"], expected)
+                # Staging: checkpoint stage drops auto/default to
+                # medium; a flat override stays flat.
+                if env_value in (None, "auto", "low"):
+                    model.set_stage("checkpoint")
+                    sys.modules["openai"] = FakeOpenAIModule(chunks, seen)  # type: ignore[assignment]
+                    try:
+                        model2 = harness.OpenAIModel()
+                        model2.set_stage("checkpoint")
+                        await model2.complete(
+                            [{"role": "user", "content": "hi"}],
+                            harness.TOOLS,
+                            tool_choice="auto",
+                            timeout=None,
+                        )
+                    finally:
+                        del sys.modules["openai"]
+                    want = "medium" if env_value != "low" else "low"
+                    self.assertEqual(seen[-1]["reasoning_effort"], want)
         finally:
             harness.MODEL = old_model
             if old_env is None:
