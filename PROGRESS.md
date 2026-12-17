@@ -517,3 +517,20 @@ PASS in 0.58s
   - **推理再分阶段：high-extract（仅第 1–6 轮且 notes 未写）/ low-write / medium-improve**（完整合格 zip 存在后）。low 抢跑风险由排期 + 格式门 + done 门 + 自动补包兜底；charged 与 effort 无关。system prompt 同步：工具参数 ~800 字符上限、生成脚本 write_file 分块写再短命令运行、长 heredoc 点名 #18 坏 JSON。
 - **验证**：test_harness_guards.py **64/64**（新增 4：排期截止/OVERDUE/下一个文件、补包散文件（#18 形状 + 无 zip 全散文件补包 OK）、重生成拦截不执行且点名下一个、推理三阶段；更新 4：hollow detail 带缺件清单、提取倒计时文案、checkpoint 推理 low、system 节奏文案）；smoke / proxy / py_compile / YAML 见提交说明。没调真 Groq、没触发 workflow、submission.yaml 只动注释（model_api 没碰）。
 - 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。上传和 dev-run #19 等主代理确认（明天额度刷新后）。
+
+## Step 21 — 失败模式回放仿真与打包不变量（2026-12-17）
+
+- **背景**：大哥发话——能做完的不要留到明天，打包这类问题不许再出现。#19 今晚触发，不再靠真跑发现问题：本地端到端仿真把 #14–#18 病理全回放一遍，失败模式在本地堵死。
+- **仿真（新增 tests/test_failure_replay.py，20 个测试）**：真文件系统（bash 真执行、文件真落盘，workdir 与 taskdir 分开，相对路径真写错目录）+ 脚本假模型按真实病理出招：#14 ls -R 打转/task.md 重读/mkdir 重复、#15 截断无工具调用、#16 相对路径/空包 zip/提前 done、#17 placeholder 五件套（CSV 改名 xlsx、空 dxf、1 页 pdf）、#18 散文件不打包/旧 zip/重生成循环、#11 坏 JSON 异常。每个场景断言同一不变量：solve() 返回时 submission.zip 含全部要求文件、格式合格、无重复条目、attempt ≤40。另有打包不变量直测（容器检查脚本对真实文件）。
+- **仿真当场抓到的漏洞（8 个，全部已修）**：
+  1. **placeholder 修复落散文件、zip 里假条目永不替换**（#17 形状续集）：旧补包只加缺件，模型把文件修好在 output/ 但不重打 zip，done 门对着旧 zip 无限打回。修：格式合格胜 placeholder、不看年龄。
+  2. **新版散文件不覆盖旧 zip 条目**（#18 旧 zip）：改进版写在 output/，zip 还是第一版。修：内容不同且散文件不旧于条目 → 散文件胜（zip 是派生产物）；内容相同不重写；旧草稿散文件不覆盖新条目；placeholder 散文件不覆盖合格条目。
+  3. **kit 时钟 wrap-up 出口不打包**：time_left 进 wrap-up 窗口直接收总结、从不查交付——散文件齐全、zip 不存在也照样交。修：final_wrap 和 nudge 上限两个出口返回前先跑交付检查（补包副作用），状态记日志。
+  4. **重复条目不折叠**，且 `z.read(name)` 对重名条目只读到最后一个、把合格版藏起来判 placeholder。修：按 ZipInfo 读、重名折叠到最优一份（合格优先）。
+  5. **子目录/大小写散文件找不到**：output/output/x（文件夹打包事故）、X.XLSX。修：output/ 递归 3 层、basename 大小写不敏感，候选按合格>浅>新选。
+  6. **要求清单解析失败时散文件不打包**：instruction 没解析出清单 → zip 缺失直接 MISSING 0 分。修：打包 output/ 里交付形状的散文件，zip 已有额外条目保留。
+  7. **zip 路径上是个目录**（空/非空）：修：空目录删掉、非空移开（.model-dir），zip 照常落盘。反斜杠条目名（output\x）按 basename 匹配。
+  8. **repack 失败时状态撒谎**：按「选好的集合」报 OK、磁盘上还是旧 zip。修：失败按磁盘真相重算状态，detail 注明 repack failed。散文件 >64MB 不读入内存（防 junk 文件 OOM 检查脚本）。
+- **打包不变量（最终形态）**：每次交付检查后，zip = 每个要求文件的最优副本（合格 > placeholder、同级新 > 旧、散文件与条目同权竞争）+ 原有额外条目，.keep/0 字节/重复条目在重写时清掉，坏包/空包/缺包从散文件重建；无事发生时 zip 字节不动（嵌套条目保持嵌套）。所有出口（done 门、checkpoint/wrap-up/hard、graceful、kit wrap-up、nudge 上限）都过检查，打包不再依赖模型记得重打。
+- **验证**：test_failure_replay **20/20**（6 场景回放 + 14 不变量边界）；test_harness_guards **64/64**；test_groq_proxy **11 过**（2 skip 同前）；smoke **6/6**。没调真 Groq、没触发 workflow、submission.yaml 没动。
+- 待传文件：harness.py、tests/test_failure_replay.py、PROGRESS.md（赶在 #19 触发前一起传）。

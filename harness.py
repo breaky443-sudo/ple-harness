@@ -203,6 +203,20 @@ Guardrails (from DESIGN.md stage B)
   the gates + schedule now force form at "low" (run #16's
   rush is bounded by them) and "medium" returns once a
   complete valid zip exists to improve.
+* Packaging invariant (failure-replay suite, after run #18):
+  packaging is mechanical and never the model's job again.
+  Every deliverable check -- and every exit from solve(),
+  including the kit-clock wrap-up and the nudge cap, which
+  previously returned a summary with loose files unzipped --
+  leaves the zip holding the best available copy of each
+  required file: loose files beside the zip (recursive,
+  case-insensitive) compete with zip entries, format-valid
+  beats placeholder at any age (a fix that landed loose
+  replaces the fake entry), newer content beats a stale zip,
+  duplicates collapse, extras survive, corrupt/empty/missing
+  zips rebuild from loose files. tests/test_failure_replay.py
+  replays runs #11/#14-#18 against a real filesystem and
+  asserts the invariant end to end.
 * Behaviour layer (run #14: first clean completion -- 30 turns, zero
   429s -- still scored 0 because the deliverable never existed; the
   model re-ran ls/mkdir/read_task.md all run, ignored the checkpoint
@@ -922,8 +936,12 @@ class ProgressState:
             self.bad_files = []
         elif status == "placeholder":
             self.missing_files = []
+            # Only the defect list before the harness suffix:
+            # "harness zipped loose: x" names a file that is
+            # now valid, not a bad one.
+            defects = detail.split("; harness", 1)[0]
             self.bad_files = [
-                name for name in self.required_files if name in detail
+                name for name in self.required_files if name in defects
             ]
         elif "missing:" in detail:
             named = detail.split("missing:", 1)[1].split(";")[0]
@@ -1975,97 +1993,64 @@ def _required_files(instruction: str) -> list[str]:
 # chars; .csv/.tsv >= 4 non-empty lines; .json must parse
 # non-empty; .svg/.html/.xml >= 500 chars; images magic bytes.
 # Failures report PLACEHOLDER with each file + reason named.
-# Repackage (run #18): before judging, loose required files
-# sitting beside the zip that are missing from it are added
-# by the harness (existing entries preserved, only missing
-# ones added, detail says "harness zipped loose: ...") --
-# the model regenerated a loose file 4x because the zip was
-# built once and never rebuilt. Missing/empty zip with no
+# Packaging invariant (runs #18 + failure-replay suite): after
+# this check, the zip holds the best available copy of every
+# required file, whatever the model did -- loose files beside
+# the zip (searched recursively, case-insensitive) are packaged
+# by the harness; format-valid beats placeholder at any age (a
+# fix that landed loose replaces the fake entry instead of
+# bouncing forever on a stale zip); between equals the newer
+# copy wins (stale zip, improved loose file), a placeholder
+# loose file never clobbers a valid entry, duplicate entries
+# collapse to the best one, extras are preserved, .keep/0-byte
+# entries drop on rewrite, and a corrupt/empty/missing zip is
+# rebuilt from loose files. With no required list parsed, loose
+# deliverable-shaped files are packaged rather than grading an
+# absent zip 0. Detail says "harness zipped loose: ..." /
+# "harness updated from loose: ...". Missing/empty zip with no
 # loose files reports MISSING/EMPTY with the missing list.
 # Any other crash exits nonzero and the shell reports INVALID.
 _ZIP_CHECK_SCRIPT = (
-    "import base64,io,json,os,re,sys,zipfile,zlib\n"
-    "path=sys.argv[1]\n"
+    'import base64,io,json,os,re,sys,time,zipfile,zlib\n'
+    'path=sys.argv[1]\n'
     "req=[r for r in sys.argv[2].split(',') if r]\n"
-    "outdir=os.path.dirname(os.path.abspath(path))\n"
-    "loose={r:os.path.join(outdir,r) for r in req\n"
-    " if os.path.isfile(os.path.join(outdir,r))\n"
-    " and os.path.getsize(os.path.join(outdir,r))>0}\n"
-    "def realof(infos):\n"
-    "    return [i for i in infos if i.file_size>0\n"
-    "     and os.path.basename(i.filename) not in ('.keep','.gitkeep')]\n"
-    "added=[]\n"
-    "try:\n"
-    "    z=zipfile.ZipFile(path); bad=z.testzip(); infos=z.infolist()\n"
-    "    keep={os.path.basename(i.filename).lower():(i.filename,z.read(i.filename))\n"
-    "     for i in realof(infos)}\n"
-    "except Exception:\n"
-    "    if not loose:\n"
-    "        if not os.path.exists(path):\n"
-    "            print('MISSING missing: '+', '.join(req)); sys.exit(0)\n"
-    "        if os.path.getsize(path)==0:\n"
-    "            print('EMPTY missing: '+', '.join(req)); sys.exit(0)\n"
-    "        raise\n"
-    "    z=None; bad=None; infos=[]; keep={}\n"
-    "missing=[r for r in req if r.lower() not in keep]\n"
-    "add=[r for r in missing if r in loose]\n"
-    "if add:\n"
-    "    # Repackage (run #18): loose required files beside the\n"
-    "    # zip are added by the harness -- only missing ones,\n"
-    "    # existing entries preserved, .keep placeholders\n"
-    "    # dropped. The model spent 4 turns regenerating a\n"
-    "    # file that was already loose in output/ because the\n"
-    "    # zip was never rebuilt; packaging is mechanical.\n"
-    "    tmp=path+'.tmp'\n"
-    "    with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as nz:\n"
-    "        for name,data in keep.values(): nz.writestr(name,data)\n"
-    "        for r in add:\n"
-    "            with open(loose[r],'rb') as fh: nz.writestr(r,fh.read())\n"
-    "    os.replace(tmp,path); added=add\n"
-    "    z=zipfile.ZipFile(path); bad=z.testzip(); infos=z.infolist()\n"
-    "real=realof(infos)\n"
-    "by={os.path.basename(i.filename).lower():i for i in real}\n"
-    "missing=[r for r in req if r.lower() not in by]\n"
-    "suffix=('; harness zipped loose: '+', '.join(added)\n"
-    " +' (do not regenerate)') if added else ''\n"
-    "ENT={'LINE','LWPOLYLINE','POLYLINE','TEXT','MTEXT','CIRCLE',"
-    "'ARC','INSERT','HATCH','DIMENSION','POINT','SPLINE','ELLIPSE',"
-    "'SOLID','3DFACE','LEADER','MLINE'}\n"
-    "def pdftext(d):\n"
-    "    total=0\n"
+    'outdir=os.path.dirname(os.path.abspath(path))\n'
+    'def base(n):\n'
+    '    return n.replace(chr(92),chr(47)).rsplit(chr(47),1)[-1]\n'
+    "EXTS={'.xlsx','.xls','.docx','.pptx','.pdf','.dxf','.dwg','.csv','.tsv','.md','.txt','.json','.png','.jpg','.jpeg','.svg','.html','.xml','.yaml','.yml'}\n"
+    "ENT={'LINE','LWPOLYLINE','POLYLINE','TEXT','MTEXT','CIRCLE','ARC','INSERT','HATCH','DIMENSION','POINT','SPLINE','ELLIPSE','SOLID','3DFACE','LEADER','MLINE'}\n"
+    'def pdftext(d):\n'
+    '    total=0\n'
     "    for m in re.finditer(rb'stream\\r?\\n(.*?)endstream',d,re.S):\n"
-    "        raw=m.group(1).strip()\n"
-    "        dec=None\n"
-    "        for cand in (raw,):\n"
-    "            try:\n"
-    "                dec=zlib.decompress(cand);break\n"
-    "            except Exception:\n"
-    "                pass\n"
-    "        if dec is None:\n"
-    "            try:\n"
-    "                dec=zlib.decompress(base64.a85decode(raw,adobe=True))\n"
-    "            except Exception:\n"
-    "                dec=raw\n"
+    '        raw=m.group(1).strip()\n'
+    '        dec=None\n'
+    '        try:\n'
+    '            dec=zlib.decompress(raw)\n'
+    '        except Exception:\n'
+    '            pass\n'
+    '        if dec is None:\n'
+    '            try:\n'
+    '                dec=zlib.decompress(base64.a85decode(raw,adobe=True))\n'
+    '            except Exception:\n'
+    '                dec=raw\n'
     "        for t in re.findall(rb'\\(([^)]*)\\)',dec):\n"
-    "            total+=len(t)\n"
-    "    return total\n"
-    "def check(name,d):\n"
-    "    ext=os.path.splitext(name.lower())[1]\n"
+    '            total+=len(t)\n'
+    '    return total\n'
+    'def check(name,d):\n'
+    '    ext=os.path.splitext(name.lower())[1]\n'
     "    if ext in ('.xlsx','.xlsm'):\n"
     "        if d[:2]!=b'PK': return 'not a real xlsx (no zip structure)'\n"
-    "        try: zz=zipfile.ZipFile(io.BytesIO(d))\n"
+    '        try: zz=zipfile.ZipFile(io.BytesIO(d))\n'
     "        except Exception: return 'xlsx zip unreadable'\n"
-    "        names=zz.namelist()\n"
-    "        sheets=[n for n in names if n.startswith('xl/worksheets/')"
-    " and n.endswith('.xml')]\n"
+    '        names=zz.namelist()\n'
+    "        sheets=[n for n in names if n.startswith('xl/worksheets/') and n.endswith('.xml')]\n"
     "        if 'xl/workbook.xml' not in names or not sheets:\n"
     "            return 'xlsx missing workbook/worksheets'\n"
-    "        cells=sum(zz.read(n).count(b'<c ')+zz.read(n).count(b'<c>')"
-    " for n in sheets)\n"
+    "        cells=sum(zz.read(n).count(b'<c ')+zz.read(n).count(b'<c>') for n in sheets)\n"
     "        if cells<8: return 'xlsx only '+str(cells)+' cells (<8)'\n"
     "    elif ext=='.docx':\n"
     "        if d[:2]!=b'PK': return 'not a real docx (no zip structure)'\n"
-    "        try: zz=zipfile.ZipFile(io.BytesIO(d))\n"
+    '        try: zz=zipfile.ZipFile(io.BytesIO(d))\n'
     "        except Exception: return 'docx zip unreadable'\n"
     "        if 'word/document.xml' not in zz.namelist():\n"
     "            return 'docx missing document.xml'\n"
@@ -2073,23 +2058,23 @@ _ZIP_CHECK_SCRIPT = (
     "        if len(txt)<300: return 'docx text '+str(len(txt))+' chars (<300)'\n"
     "    elif ext=='.pptx':\n"
     "        if d[:2]!=b'PK': return 'not a real pptx (no zip structure)'\n"
-    "        try: zz=zipfile.ZipFile(io.BytesIO(d))\n"
+    '        try: zz=zipfile.ZipFile(io.BytesIO(d))\n'
     "        except Exception: return 'pptx zip unreadable'\n"
     "        if not [n for n in zz.namelist() if n.startswith('ppt/slides/slide')]:\n"
     "            return 'pptx has no slides'\n"
     "    elif ext=='.dxf':\n"
     "        if d[:18]==b'AutoCAD Binary DXF': return None\n"
     "        lines=[ln.strip() for ln in d.decode('utf-8','ignore').splitlines()]\n"
-    "        n=0;inside=False\n"
-    "        for i,ln in enumerate(lines):\n"
+    '        n=0;inside=False\n'
+    '        for ln in lines:\n'
     "            if ln=='ENTITIES': inside=True\n"
     "            elif inside and ln=='ENDSEC': break\n"
-    "            elif inside and ln in ENT: n+=1\n"
+    '            elif inside and ln in ENT: n+=1\n'
     "        if n<3: return 'dxf only '+str(n)+' entities (<3)'\n"
     "    elif ext=='.pdf':\n"
     "        if d[:4]!=b'%PDF': return 'not a real pdf (no %PDF header)'\n"
-    "        t=pdftext(d)\n"
-    "        if t<300 and len(d)<20000:\n"
+    '        t=pdftext(d)\n'
+    '        if t<300 and len(d)<20000:\n'
     "            return 'pdf only ~'+str(t)+' chars text (<300)'\n"
     "    elif ext in ('.md','.txt'):\n"
     "        if len(d)<800: return 'only '+str(len(d))+' bytes (<800)'\n"
@@ -2106,23 +2091,164 @@ _ZIP_CHECK_SCRIPT = (
     "        if d[:8]!=bytes([137,80,78,71,13,10,26,10]): return 'not a real png'\n"
     "    elif ext in ('.jpg','.jpeg'):\n"
     "        if d[:3]!=bytes([255,216,255]): return 'not a real jpeg'\n"
-    "    return None\n"
-    "targets=[by[r.lower()] for r in req if r.lower() in by] if req else real\n"
-    "badfiles=[]\n"
-    "for i in targets:\n"
-    "    why=check(os.path.basename(i.filename),z.read(i.filename))\n"
-    "    if why: badfiles.append(os.path.basename(i.filename)+': '+why)\n"
-    "if bad is not None:\n"
+    '    return None\n'
+    '# Loose candidates beside the zip (run #18): required files the\n'
+    '# model produced but never (re)zipped. Searched recursively to\n'
+    '# depth 3, case-insensitive basename -- output/output/x from a\n'
+    '# folder zip and X.XLSX from a careless generator are the same\n'
+    '# deliverable. Best candidate per basename: format-valid first,\n'
+    '# then shallowest, then newest.\n'
+    'loose={}\n'
+    'for root,dirs,files in os.walk(outdir):\n'
+    '    rel=os.path.relpath(root,outdir)\n'
+    "    depth=0 if rel=='.' else rel.count(os.sep)+1\n"
+    '    if depth>=3: dirs[:]=[]\n'
+    '    for f in files:\n'
+    "        if f in ('.keep','.gitkeep'): continue\n"
+    '        p=os.path.join(root,f)\n'
+    '        if os.path.abspath(p)==os.path.abspath(path): continue\n'
+    "        if p==path+'.tmp': continue\n"
+    '        try:\n'
+    '            size=os.path.getsize(p)\n'
+    '            if size==0 or size>67108864: continue\n'
+    '            mtime=os.path.getmtime(p)\n'
+    "            with open(p,'rb') as fh: data=fh.read()\n"
+    '        except Exception:\n'
+    '            continue\n'
+    '        key=f.lower()\n'
+    '        cand=(check(f,data) is None,-depth,mtime,f,data)\n'
+    '        if key not in loose or cand[:3]>loose[key][:3]:\n'
+    '            loose[key]=cand\n'
+    'reqkeys={r.lower() for r in req}\n'
+    'usable=[k for k in loose if k in reqkeys] if req else list(loose)\n'
+    '# Existing zip entries. A corrupt/empty/missing zip is rebuilt\n'
+    '# from loose files when any exist; with nothing loose it keeps\n'
+    '# the old verdicts (MISSING/EMPTY, crash -> shell INVALID).\n'
+    'infos=[];entries=[];bad=None;zip_ok=True\n'
+    'try:\n'
+    '    z=zipfile.ZipFile(path);bad=z.testzip();infos=z.infolist()\n'
+    '    for i in infos:\n'
+    '        if i.file_size==0: continue\n'
+    "        if base(i.filename) in ('.keep','.gitkeep'): continue\n"
+    '        # z.read(info), not z.read(name): duplicate names\n'
+    '        # read back the LAST entry, hiding the valid one.\n'
+    '        try: data=z.read(i)\n'
+    '        except Exception: continue\n'
+    '        try: mtime=time.mktime(i.date_time+(0,0,-1))\n'
+    '        except Exception: mtime=0\n'
+    '        entries.append((i.filename,data,mtime))\n'
+    '    z.close()\n'
+    'except Exception:\n'
+    '    zip_ok=False\n'
+    '    if not usable:\n'
+    '        if not os.path.exists(path):\n'
+    "            print('MISSING missing: '+', '.join(req));sys.exit(0)\n"
+    '        if os.path.getsize(path)==0:\n'
+    "            print('EMPTY missing: '+', '.join(req));sys.exit(0)\n"
+    '        raise\n'
+    'if not req:\n'
+    '    # Instruction parse found no required list: package the\n'
+    '    # loose deliverable-shaped files rather than grade an\n'
+    '    # absent zip 0 (extras already in the zip are preserved).\n'
+    '    req=sorted({loose[k][3] for k in loose\n'
+    '                if os.path.splitext(k)[1] in EXTS})\n'
+    '    reqkeys={r.lower() for r in req}\n'
+    '# Choose, per required file, between the best zip entry and the\n'
+    '# best loose candidate. Format-valid beats placeholder at any\n'
+    '# age (run #17 fix landed loose, zip kept the fake); between\n'
+    '# equals the newer copy wins (stale zip, improved loose\n'
+    '# file): loose content that differs from the entry and is\n'
+    '# not older than it is the working copy, the zip is the\n'
+    '# derived artifact -- mtime alone cannot tell a 1 s-later\n'
+    '# improvement from the repack that zipped the old copy.\n'
+    '# Identical content never rewrites. A placeholder loose\n'
+    '# file never clobbers a valid zip entry.\n'
+    'added=[];updated=[];final=[];chosen={};disk={}\n'
+    'dup=False\n'
+    'for r in req:\n'
+    '    key=r.lower()\n'
+    '    zcands=[e for e in entries\n'
+    '            if base(e[0]).lower()==key]\n'
+    '    if len(zcands)>1: dup=True\n'
+    '    zbest=None\n'
+    '    for name,data,mtime in zcands:\n'
+    '        cand=(check(name,data) is None,mtime,len(data),name,data)\n'
+    '        if zbest is None or cand[:3]>zbest[:3]: zbest=cand\n'
+    '    lbest=loose.get(key)\n'
+    '    if lbest is not None and (zbest is None\n'
+    '            or (lbest[0] and not zbest[0])\n'
+    '            or (lbest[0]==zbest[0] and lbest[4]!=zbest[4]\n'
+    '                and lbest[2]>=zbest[1]-2)):\n'
+    '        chosen[key]=(r,lbest[4],lbest[2])\n'
+    '        (added if zbest is None else updated).append(r)\n'
+    '    elif zbest is not None:\n'
+    '        chosen[key]=(zbest[3],zbest[4],zbest[1])\n'
+    '    if zbest is not None:\n'
+    '        disk[key]=(zbest[3],zbest[4],zbest[1])\n'
+    'extras={};extra_dup=False\n'
+    'for name,data,mtime in entries:\n'
+    '    if base(name).lower() in reqkeys: continue\n'
+    '    cand=(check(name,data) is None,mtime,len(data),name,data)\n'
+    '    if name in extras:\n'
+    '        extra_dup=True\n'
+    '        if cand[:3]<=extras[name][:3]: continue\n'
+    '    extras[name]=cand\n'
+    'for name in sorted(extras):\n'
+    '    c=extras[name];final.append((c[3],c[4],c[1]))\n'
+    'for r in req:\n'
+    '    if r.lower() in chosen: final.append(chosen[r.lower()])\n'
+    'notes=[]\n'
+    "if added: notes.append('harness zipped loose: '+', '.join(added))\n"
+    "if updated: notes.append('harness updated from loose: '+', '.join(updated))\n"
+    "suffix=('; '+'; '.join(notes)+' (do not regenerate)') if notes else ''\n"
+    '# Rewrite when the chosen set differs from what is on disk:\n'
+    '# loose added/updated, duplicate entries to collapse, or a\n'
+    '# corrupt/empty/missing zip rebuilt from loose. Otherwise the\n'
+    '# zip is left byte-identical (nested entries stay nested).\n'
+    'if added or updated or dup or extra_dup or not zip_ok:\n'
+    '    try:\n'
+    "        tmp=path+'.tmp'\n"
+    "        with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as nz:\n"
+    '            for name,data,mtime in final:\n'
+    '                dt=time.localtime(max(mtime,315532800))[:6]\n'
+    '                info=zipfile.ZipInfo(name,dt)\n'
+    '                info.compress_type=zipfile.ZIP_DEFLATED\n'
+    '                nz.writestr(info,data)\n'
+    '        if os.path.isdir(path):\n'
+    '            # Model made a directory where the zip belongs.\n'
+    '            try: os.rmdir(path)\n'
+    '            except Exception:\n'
+    '                os.rename(path,path+\'.model-dir\')\n'
+    '        os.replace(tmp,path)\n'
+    '        bad=None\n'
+    '    except Exception:\n'
+    "        suffix+='; harness repack failed'\n"
+    '        # Status must describe the disk, not the chosen\n'
+    '        # set that failed to land.\n'
+    '        chosen=disk\n'
+    '        final=[(c[3],c[4],c[1]) for c in extras.values()]\n'
+    '        final+=[disk[r.lower()] for r in req\n'
+    '                if r.lower() in disk]\n'
+    '        try: os.remove(path+\'.tmp\')\n'
+    '        except Exception: pass\n'
+    'missing=[r for r in req if r.lower() not in chosen]\n'
+    'targets=[chosen[r.lower()] for r in req if r.lower() in chosen]\n'
+    'if not reqkeys: targets=final\n'
+    'badfiles=[]\n'
+    'for name,data,mtime in targets:\n'
+    '    why=check(base(name),data)\n'
+    "    if why: badfiles.append(base(name)+': '+why)\n"
+    'if bad is not None:\n'
     "    print('INVALID corrupt entry '+bad)\n"
-    "elif not real:\n"
+    'elif not final:\n'
     "    print('HOLLOW missing: '+', '.join(missing)\n"
-    "     +' entries: '+(', '.join(i.filename for i in infos[:6]) or 'none'))\n"
-    "elif missing:\n"
+    "          +' entries: '+(', '.join(i.filename for i in infos[:6]) or 'none'))\n"
+    'elif missing:\n'
     "    print('INCOMPLETE missing: '+', '.join(missing)+suffix)\n"
-    "elif badfiles:\n"
+    'elif badfiles:\n'
     "    print('PLACEHOLDER '+'; '.join(badfiles)+suffix)\n"
-    "else:\n"
-    "    print('OK '+str(len(real))+' files'+suffix)\n"
+    'else:\n'
+    "    print('OK '+str(len(final))+' files'+suffix)\n"
 )
 
 
@@ -2768,6 +2894,21 @@ async def solve(session: ple_bridge.Session) -> str:
             # the loop accepted it as the final answer after 1 tool call
             # total — no deliverable on disk, score 0.
             if final_wrap:
+                # Packaging invariant on every exit: the kit
+                # clock (wrap_up) reaches here without any
+                # deliverable check having run -- loose complete
+                # files beside a missing/stale zip would grade
+                # 0 (failure-replay suite). The check repackages
+                # loose files as a side effect; its verdict is
+                # logged, the summary stands either way.
+                status, detail = await _check_deliverable(
+                    session, deliverable_path, required_files
+                )
+                progress.update_deliverable(status, detail)
+                await session.log(
+                    f"final wrap: deliverable={status}"
+                    + (f" ({detail})" if detail else "")
+                )
                 return session.final_message
             if reply.text and not cut and tool_calls_made > 0:
                 # Done gate (runs #7, #16): the model said "done" --
@@ -2813,6 +2954,16 @@ async def solve(session: ple_bridge.Session) -> str:
                 )
                 continue
             if nudges == MAX_NUDGES:
+                # Same packaging invariant as final_wrap: never
+                # leave loose deliverables unzipped on an exit.
+                status, detail = await _check_deliverable(
+                    session, deliverable_path, required_files
+                )
+                progress.update_deliverable(status, detail)
+                await session.log(
+                    f"nudge cap: deliverable={status}"
+                    + (f" ({detail})" if detail else "")
+                )
                 return session.final_message
             nudges, head = nudges + 1, text
             if reply.raw_message.get("content"):
