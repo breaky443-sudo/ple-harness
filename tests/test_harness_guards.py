@@ -83,7 +83,17 @@ Covers the two failures that cost dev-run #6 its score:
   "placeholder" with file + reason; the workflow flips to
   extraction-first (notes with values + sources before writing,
   progress state tracks it) and reasoning effort is staged
-  (high exploring/extracting, medium writing).
+  (high exploring/extracting, medium writing);
+* the pacing layer (run #18): extraction-first regressed to
+  1 of 5 files -- turns 1-10 pure ls loops, 7 bad-JSON
+  attempts on long heredocs at reasoning "medium", one file
+  regenerated 4x loose in output/ while the zip was never
+  rebuilt and two files were never attempted. Extraction is
+  timeboxed to turn 6, required files get per-file deadlines
+  in the progress state, the deliverable check repackages
+  loose required files into the zip, regenerating a produced
+  file while others are missing is blocked, and reasoning
+  stages high-extract / low-write / medium-improve.
 """
 
 import asyncio
@@ -1176,6 +1186,12 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invented values", harness.SYSTEM)
         self.assertIn("renamed .xlsx", harness.SYSTEM)
         self.assertIn("format-checks", harness.SYSTEM)
+        # Run #18: extraction timeboxed, per-file schedule,
+        # no regenerating produced files, short scripts.
+        self.assertIn("turns 1-6", harness.SYSTEM)
+        self.assertIn("turn deadline", harness.SYSTEM)
+        self.assertIn("Never regenerate", harness.SYSTEM)
+        self.assertIn("all files valid first", harness.SYSTEM)
 
 
 
@@ -1643,7 +1659,8 @@ class ContentGateTests(unittest.IsolatedAsyncioTestCase):
                 z.writestr("output/.keep", "")
             code, out = check(path, self.REQUIRED)
             self.assertEqual(code, 0)
-            self.assertEqual(out, "HOLLOW entries: output/, output/.keep")
+            self.assertTrue(out.startswith("HOLLOW missing: "), out)
+            self.assertIn("entries: output/, output/.keep", out)
             # One real file, one 0-byte required file: both defects
             # named (0-byte counts as missing).
             with zipfile.ZipFile(path, "w") as z:
@@ -1879,7 +1896,7 @@ class QualityGateTests(unittest.IsolatedAsyncioTestCase):
     def test_progress_state_tracks_extraction(self) -> None:
         state = harness.ProgressState(DELIVERABLE)
         self.assertIn("Extracted values: NOT yet", state.render(0))
-        self.assertIn("EXTRACT first", state.render(0))
+        self.assertIn("EXTRACT now, hard deadline turn 6", state.render(0))
         state.record(
             ("write_file", "/app/notes.md", 1, 10),
             "write_file .../notes.md", 1, "ok",
@@ -1889,6 +1906,144 @@ class QualityGateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(state.extracted)
         self.assertIn("Extracted values: notes written", state.render(1))
+
+
+class PacingTests(unittest.IsolatedAsyncioTestCase):
+    """Run #18: 1 of 5 files -- ls loops, regen loop, stale zip."""
+
+    REQUIRED = ContentGateTests.REQUIRED
+
+    def test_schedule_deadlines_and_overdue_write_order(self) -> None:
+        state = harness.ProgressState(DELIVERABLE, self.REQUIRED)
+        # Extraction timebox, then per-file deadlines 8/10/12/14/16.
+        self.assertIn("hard deadline turn 6", state.render(0))
+        self.assertEqual(
+            [state.deadline_for(n) for n in self.REQUIRED],
+            [8, 10, 12, 14, 16],
+        )
+        # Past the timebox with no notes: writing is ordered
+        # anyway, next file named, no more exploring.
+        text = state.render(7)
+        self.assertIn("WRITE lateral_schedule.xlsx by turn 8", text)
+        self.assertIn("all valid first", text)
+        self.assertIn("Notes unfinished", text)
+        # Overdue is called out; missing list drives next file.
+        state.update_deliverable(
+            "incomplete",
+            "missing: calculations.pdf, design_basis.md; "
+            "harness zipped loose: diaphragm_plan.dxf "
+            "(do not regenerate)",
+        )
+        self.assertEqual(state.next_file(), "calculations.pdf")
+        text = state.render(15)
+        self.assertIn("WRITE calculations.pdf by turn 14 (OVERDUE)", text)
+        self.assertIn("2 file(s) left", text)
+
+    def test_check_repackages_loose_required_files(self) -> None:
+        """#18 shape: zip has 1 file, 2 more loose beside it."""
+        import subprocess
+        import tempfile
+        import zipfile
+
+        shapes = _good_shapes()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "submission.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr(
+                    "lateral_schedule.xlsx",
+                    shapes["lateral_schedule.xlsx"],
+                )
+            for name in ("diaphragm_plan.dxf", "constraint_register.xlsx"):
+                with open(os.path.join(tmp, name), "wb") as fh:
+                    fh.write(shapes[name])
+            run = subprocess.run(
+                [sys.executable, "-c", harness._ZIP_CHECK_SCRIPT,
+                 path, ",".join(self.REQUIRED)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            out = run.stdout.strip()
+            self.assertTrue(
+                out.startswith(
+                    "INCOMPLETE missing: calculations.pdf, "
+                    "design_basis.md"
+                ), out,
+            )
+            self.assertIn("harness zipped loose:", out)
+            self.assertEqual(
+                sorted(zipfile.ZipFile(path).namelist()),
+                ["constraint_register.xlsx", "diaphragm_plan.dxf",
+                 "lateral_schedule.xlsx"],
+            )
+            # Missing zip + all five loose: packaged and OK.
+            os.remove(path)
+            for name, data in shapes.items():
+                with open(os.path.join(tmp, name), "wb") as fh:
+                    fh.write(data)
+            run = subprocess.run(
+                [sys.executable, "-c", harness._ZIP_CHECK_SCRIPT,
+                 path, ",".join(self.REQUIRED)],
+                capture_output=True, text=True,
+            )
+            self.assertTrue(
+                run.stdout.strip().startswith("OK 5 files"),
+                run.stdout,
+            )
+
+    async def test_regen_of_produced_file_blocked_next_named(self) -> None:
+        out_dir = os.path.dirname(DELIVERABLE)
+        gen = (
+            f"python3 gen.py {out_dir}/constraint_register.xlsx"
+        )
+        model = ScriptedModel(
+            [
+                _tool_reply(gen),
+                _tool_reply(gen),  # regen while others missing
+                _tool_reply(
+                    f"python3 gen.py {out_dir}/calculations.pdf"
+                ),
+                _reply("Done."),
+            ]
+        )
+        old = harness.choose_model
+        harness.choose_model = lambda: model  # type: ignore[assignment]
+        self.addCleanup(lambda: setattr(harness, "choose_model", old))
+        session = ContentGateTests()._session()
+        # tool, tool(blocked, no exec), tool, done-gate check
+        session.exec_outputs = ["ok\n", "ok\n", "OK 5 files\n"]
+        final = await harness.solve(session)  # type: ignore[arg-type]
+        self.assertEqual(final, "Done.")
+        gen_calls = [c for c in session.exec_calls if "gen.py" in c]
+        self.assertEqual(len(gen_calls), 2)  # regen never executed
+        tool_texts = [
+            str(m.get("content", ""))
+            for req in model.seen_messages
+            for m in req
+            if m.get("role") == "tool"
+        ]
+        blocked = [t for t in tool_texts if "BLOCKED regeneration" in t]
+        self.assertGreaterEqual(len(blocked), 1)
+        self.assertIn("constraint_register.xlsx is already produced",
+                      blocked[0])
+        self.assertIn("lateral_schedule.xlsx", blocked[0])
+        self.assertTrue(
+            any("regen blocked" in log for log in session.logs)
+        )
+
+    def test_reasoning_stages_write_low_improve_medium(self) -> None:
+        old_model = harness.MODEL
+        old_env = os.environ.pop("REASONING_EFFORT", None)
+        harness.MODEL = "gpt-oss-120b"
+        try:
+            self.assertEqual(harness._reasoning_effort("explore"), "high")
+            self.assertEqual(harness._reasoning_effort("write"), "low")
+            self.assertEqual(
+                harness._reasoning_effort("checkpoint"), "low")
+            self.assertEqual(harness._reasoning_effort("improve"), "medium")
+        finally:
+            harness.MODEL = old_model
+            if old_env is not None:
+                os.environ["REASONING_EFFORT"] = old_env
 
 
 class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -2012,8 +2167,10 @@ class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("reasoning_effort", seen[0])
                 else:
                     self.assertEqual(seen[0]["reasoning_effort"], expected)
-                # Staging: checkpoint stage drops auto/default to
-                # medium; a flat override stays flat.
+                # Staging (run #18): checkpoint/write stage
+                # drops auto/default to low (medium writing
+                # burned 6 bad-JSON attempts + 1 truncation);
+                # improve returns to medium; flat stays flat.
                 if env_value in (None, "auto", "low"):
                     model.set_stage("checkpoint")
                     sys.modules["openai"] = FakeOpenAIModule(chunks, seen)  # type: ignore[assignment]
@@ -2028,7 +2185,7 @@ class TruncationGuardTests(unittest.IsolatedAsyncioTestCase):
                         )
                     finally:
                         del sys.modules["openai"]
-                    want = "medium" if env_value != "low" else "low"
+                    want = "low"
                     self.assertEqual(seen[-1]["reasoning_effort"], want)
         finally:
             harness.MODEL = old_model

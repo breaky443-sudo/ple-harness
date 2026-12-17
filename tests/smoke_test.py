@@ -239,9 +239,10 @@ class ConfigTests(unittest.TestCase):
         # prompt budget kept (5736 total, ~34 attempts/day).
         self.assertEqual(cfg["env"]["MAX_OUTPUT_TOKENS"], "1536")
         self.assertEqual(cfg["env"]["PROMPT_TOKEN_BUDGET"], "4200")
-        # Runs #15-#17: flat "high" truncated, "low" rushed,
-        # flat "medium" placeholder content. Explicit "auto"
-        # (staged high-explore / medium-write) -- omitting it
+        # Runs #15-#18: flat "high" truncated, "low" rushed,
+        # flat "medium" placeholder, medium-write bad-JSON
+        # burn. Explicit "auto" (staged high-extract /
+        # low-write / medium-improve) -- omitting it
         # lets the evaluation gateway default gpt-oss back to
         # flat "high" (upstream docs/models.md).
         self.assertEqual(cfg["env"]["REASONING_EFFORT"], "auto")
