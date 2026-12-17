@@ -43,17 +43,19 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # replies cut by the cap are continued by the harness nudge, so
 # capping costs turns, not work.) The harness defaults match; these
 # env values are what the evaluator applies.
-# REASONING_EFFORT (runs #15-#17): flat "high" with a 1536 output
+# REASONING_EFFORT (runs #15-#18): flat "high" with a 1536 output
 # cap truncated 10 turns before any tool call (#15); "low" rushed
 # a placeholder empty-folder zip (#16); flat "medium" produced
-# all five files with placeholder content and invented values
-# (#17, 37 attempts / 190k charged). "auto" stages it for
-# gpt-oss: "high" while exploring/extracting (short inspection
-# calls, extraction quality decides the score), "medium" from
-# the checkpoint on (writing chunks, where truncation burns
-# scarce attempts). The truncation correction, placeholder
-# format gate and done gate bound the worst case; charged tokens
-# count requested size either way. It must stay explicit: the
+# all five files with placeholder content (#17); staged
+# high-explore / medium-write regressed to 1 of 5 files (#18:
+# ls loops, 7 bad-JSON attempts on long heredocs at "medium",
+# one file regenerated 4x loose while the zip was never
+# rebuilt). "auto" now stages high-extract (turns 1-6 only) /
+# low-write (tool call lands fast; per-file schedule, format
+# gate, done gate and harness repackage of loose files force
+# completeness) / medium-improve (once a valid zip exists).
+# Charged tokens count requested size either way. It must stay
+# explicit: the
 # evaluation gateway defaults an omitted reasoning level to
 # "high" for gpt-oss (upstream docs/models.md), which would
 # restore flat-high in the final evaluation. A flat level in

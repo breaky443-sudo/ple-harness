@@ -176,6 +176,33 @@ Guardrails (from DESIGN.md stage B)
   spent 37 attempts/190k at medium, so flat "high" risks
   never finishing; REASONING_EFFORT=auto selects the staging,
   a flat level still overrides).
+* Pacing layer (run #18: extraction-first regressed to 1 of 5
+  files in the zip, still 0 -- turns 1-10 were pure `ls -R`
+  loops, no notes, no governing document ever read; 7 of 33
+  attempts died as bad tool-call JSON and 1 truncated, mostly
+  long generator heredocs at reasoning "medium"; the schedule
+  was rewritten 3x and constraint_register regenerated 4x,
+  every script exit 0 and landing loose in output/, but the
+  zip was built once (turn 17, schedule only) and never
+  rebuilt -- reminders named the files "missing" from the
+  zip and the model read that as "regenerate them", so
+  calculations.pdf and design_basis.md were never attempted;
+  hard stop at 25 turns / charged 189k, incomplete). Fixes:
+  extraction is timeboxed (turns 1-6, then writing regardless
+  of notes), required files get per-file turn deadlines in
+  the progress state (all valid first, quality after), the
+  deliverable check itself repackages loose required files
+  sitting beside the zip into it (only adding missing ones,
+  never overwriting entries -- packaging is mechanical, and
+  a turn spent re-zipping or regenerating a present file is
+  a turn not spent on the next file), regenerating an
+  already-produced required file while others are missing
+  is blocked with the next file named, and staged reasoning
+  becomes high-extract / low-write / medium-improve: "medium"
+  writing is where the bad-JSON/truncation burn was, while
+  the gates + schedule now force form at "low" (run #16's
+  rush is bounded by them) and "medium" returns once a
+  complete valid zip exists to improve.
 * Behaviour layer (run #14: first clean completion -- 30 turns, zero
   429s -- still scored 0 because the deliverable never existed; the
   model re-ran ls/mkdir/read_task.md all run, ignored the checkpoint
@@ -354,17 +381,20 @@ def _reasoning_effort(stage: str | None = None) -> str | None:
     zip. Run #17 at flat "medium" produced all five files with
     placeholder content and invented values (29 turns, 37
     attempts, charged 190k): form was forced by the gates,
-    substance was not. So effort is now STAGED for gpt-oss:
-    "high" while exploring/extracting (stage None/"explore" --
-    inspection calls are short, truncation risk is low, and
-    extraction quality decides the score), "medium" from the
-    checkpoint on (writing chunks, where a truncated reply
-    burns one of ~34 daily attempts and #17 already spent 37).
-    Flat "high" was rejected for exactly that attempt burn;
-    the truncation correction, placeholder format gate and
-    done gate bound the staged version's worst case. Charged
-    tokens count requested size either way, so staging costs
-    no extra quota per attempt. REASONING_EFFORT overrides:
+    substance was not. Effort was staged high-explore /
+    medium-write for run #18, which regressed to 1 of 5
+    files: explore turns were pure ls loops (high bought
+    nothing observable, 1 bad JSON, no truncation), while
+    medium writing burned 6 bad-JSON attempts + 1 truncation
+    on long generator heredocs. So staging is now
+    high-extract (turns 1-6 only) / low-write (tool call
+    lands fast; schedule, format gate, done gate and
+    repackage force completeness, bounding run #16's
+    low-rush failure) / medium-improve (once a complete
+    valid zip exists, quality work gets the reasoning).
+    Flat "high" stays rejected; charged tokens count
+    requested size either way, so staging costs no extra
+    quota per attempt. REASONING_EFFORT overrides:
     a flat level (low/medium/high) applies all run, "auto"
     selects the staging (submission.yaml sets "auto" so the
     choice is visible where the evaluator reads it), and
@@ -381,7 +411,9 @@ def _reasoning_effort(stage: str | None = None) -> str | None:
         return None if env in ("off", "none") else env
     model = MODEL.lower()
     if "gpt-oss" in model:
-        return "high" if stage in (None, "explore") else "medium"
+        if stage in (None, "explore"):
+            return "high"
+        return "medium" if stage == "improve" else "low"
     if any(m in model for m in ("claude", "glm", "gpt-6", "deepseek-v4")):
         return "max"
     return "high"
@@ -422,7 +454,21 @@ GROQ_DAILY_TOKEN_WARN = 150_000
 # call = <= 82, inside the proxy's 85 backstop and the 100/day cap.
 # Env-overridable for the final evaluation, where the sponsored
 # model is not rate-limited like Groq's free tier.
-CHECKPOINT_TURN = int(os.environ.get("PLE_CHECKPOINT_TURN", "10"))
+# Extraction timebox + per-file deadlines (run #18: turns 1-10
+# pure ls loops, extraction never happened, writing started at
+# the turn-10 checkpoint with ~15 attempts of real budget left
+# and bad-JSON burn on top). Extraction gets turns 1..6; from
+# turn 6 the state orders writing whether or not notes exist
+# (gaps filled later, during improvement). Required file i is
+# due by EXTRACT + STEP*(i+1) -- five files: 8/10/12/14/16,
+# complete zip by ~17, leaving the back half of the budget
+# for bad-JSON recovery and quality improvement. Checkpoint
+# (first on-disk check + repackage + reminder) moves 10 -> 8
+# to match the first file deadline. Env-overridable like the
+# other clocks for the final evaluation's larger budget.
+EXTRACT_DEADLINE_TURN = int(os.environ.get("PLE_EXTRACT_TURN", "6"))
+FILE_DEADLINE_STEP = int(os.environ.get("PLE_FILE_STEP", "2"))
+CHECKPOINT_TURN = int(os.environ.get("PLE_CHECKPOINT_TURN", "8"))
 WRAPUP_TURN = int(os.environ.get("PLE_WRAPUP_TURN", "30"))
 HARD_TURN = int(os.environ.get("PLE_HARD_TURN", "40"))
 WRAPUP_ELAPSED_SEC = float(os.environ.get("PLE_WRAPUP_ELAPSED_SEC", "7200"))
@@ -694,6 +740,11 @@ def _checkpoint_message(
         "(your notes file) -- invented values, renamed-CSV "
         "spreadsheets, empty drawings and placeholder PDFs are "
         "format-checked and bounce. Approximate beats missing. "
+        "Follow the progress-state schedule (per-file turn "
+        "deadlines, next file named): all files valid first, "
+        "improve after; do not regenerate files already "
+        "produced -- loose required files are zipped by the "
+        "harness itself. "
         "Then improve in place, re-zipping after each change. "
         "This order repeats every turn until the zip contains "
         "the real files."
@@ -713,7 +764,9 @@ def _wrapup_message(
         "chunks of at most ~800 characters (append=true), one file "
         "per turn, absolute paths only -- never all files in one "
         "reply, it truncates; "
-        "(2) zip the individual files listed explicitly; "
+        "(2) loose required files are zipped by the harness "
+        "itself -- do not regenerate files already produced, "
+        "spend turns only on files still missing; "
         "(3) verify with `unzip -l` that every required file is "
         "listed with non-zero size; (4) summary, "
         "no tool call. Approximate and complete grades; unfinished "
@@ -814,7 +867,11 @@ def _call_key(call: dict[str, Any], generation: int) -> tuple:
 class ProgressState:
     """What the model has done, kept outside the trimmed history."""
 
-    def __init__(self, deliverable_path: str) -> None:
+    def __init__(
+        self,
+        deliverable_path: str,
+        required_files: list[str] | tuple[str, ...] = (),
+    ) -> None:
         self.deliverable_path = deliverable_path
         self.deliverable_status = "not checked yet"
         # Content-gate detail (run #16): which required files are
@@ -827,9 +884,64 @@ class ProgressState:
         # notes/extract file is written; rendered every turn so
         # trimming cannot erase whether extraction happened.
         self.extracted = False
+        # Pacing (run #18): required files with per-file turn
+        # deadlines. `missing` starts as everything and is
+        # updated from each deliverable check; `bad` holds
+        # placeholder-named files (allowed to regenerate);
+        # `produced` holds required files a successful script /
+        # write landed loose in the output folder (the check
+        # repackages them into the zip -- regenerating one
+        # while others are missing is blocked, run #18 looped
+        # constraint_register 4x that way).
+        self.required_files = list(required_files)
+        self.missing_files = list(required_files)
+        self.bad_files: list[str] = []
+        self.produced_files: list[str] = []
         # key -> [label, count, last turn, result snippet]
         self.actions: dict[tuple, list[Any]] = {}
         self.files_written: list[str] = []
+
+    def deadline_for(self, name: str) -> int | None:
+        if name not in self.required_files:
+            return None
+        idx = self.required_files.index(name)
+        return EXTRACT_DEADLINE_TURN + FILE_DEADLINE_STEP * (idx + 1)
+
+    def next_file(self) -> str:
+        """The one file to produce next: first missing, else
+        first placeholder-bad, else nothing."""
+        if self.missing_files:
+            return self.missing_files[0]
+        return self.bad_files[0] if self.bad_files else ""
+
+    def update_deliverable(self, status: str, detail: str) -> None:
+        self.deliverable_status = status
+        self.deliverable_detail = detail
+        if status in ("ok", "ok_basic", "uncheckable"):
+            self.missing_files = []
+            self.bad_files = []
+        elif status == "placeholder":
+            self.missing_files = []
+            self.bad_files = [
+                name for name in self.required_files if name in detail
+            ]
+        elif "missing:" in detail:
+            named = detail.split("missing:", 1)[1].split(";")[0]
+            self.missing_files = [
+                name.strip()
+                for name in named.split(",")
+                if name.strip() in self.required_files
+            ]
+            self.bad_files = []
+        elif self.required_files:
+            # missing/empty/hollow/invalid with no names parsed:
+            # assume nothing required is safely in the zip yet.
+            self.missing_files = [
+                name
+                for name in self.required_files
+                if name not in self.produced_files
+            ] or list(self.required_files)
+            self.bad_files = []
 
     def seen(self, key: tuple) -> list[Any] | None:
         return self.actions.get(key)
@@ -850,15 +962,33 @@ class ProgressState:
             path = str(_call_args(call).get("path", ""))
             if path and path not in self.files_written:
                 self.files_written.append(path)
-            base = os.path.basename(path).lower()
-            if any(w in base for w in ("note", "extract", "values")):
+            base = os.path.basename(path)
+            if base in self.required_files and (
+                base not in self.produced_files
+            ):
+                self.produced_files.append(base)
+            if any(w in base.lower() for w in ("note", "extract", "values")):
                 self.extracted = True
         elif call.get("name") == "bash":
-            command = str(_call_args(call).get("command", "")).lower()
-            if ("note" in command or "extract" in command) and (
-                ">" in command or "tee" in command
+            command = str(_call_args(call).get("command", ""))
+            low = command.lower()
+            if ("note" in low or "extract" in low) and (
+                ">" in command or "tee" in low
             ):
                 self.extracted = True
+            # A generator that exited 0 naming a required file
+            # under the output folder produced it loose (run
+            # #18: constraint_register landed 4x this way and
+            # was never zipped). Relative-path mentions do not
+            # count -- run #16's script wrote to the wrong
+            # folder and "succeeded".
+            out_dir = os.path.dirname(self.deliverable_path)
+            if "exit code 0" in str(content) and out_dir in command:
+                for name in self.required_files:
+                    if name in command and (
+                        name not in self.produced_files
+                    ):
+                        self.produced_files.append(name)
 
     def render(self, turns: int) -> str:
         # Capped hard (run #15: state + reminder + checkpoint order
@@ -876,17 +1006,52 @@ class ProgressState:
         files = ", ".join(
             _shorten(p, 50) for p in self.files_written[-6:]
         ) or "none"
+        nxt_file = self.next_file()
+        deadline = self.deadline_for(nxt_file) if nxt_file else None
+        due = (
+            f" by turn {deadline}"
+            + (" (OVERDUE)" if deadline is not None and turns >= deadline else "")
+            if deadline is not None
+            else ""
+        )
+        left = len(self.missing_files) + len(self.bad_files)
         if self.deliverable_status in ("ok", "ok_basic"):
             nxt = (
                 "Next: improve the files in place, re-zip + verify "
                 "after every change."
             )
-        elif not self.extracted and self.stage == "explore":
+        elif (
+            not self.extracted
+            and self.stage == "explore"
+            and turns < EXTRACT_DEADLINE_TURN
+        ):
             nxt = (
-                "Next: EXTRACT first -- mine governing documents "
-                "and templates into a notes file (every key value "
-                "+ its source document/clause), then write "
-                f"deliverables into {out_dir}/ from those values."
+                f"Next: EXTRACT now, hard deadline turn "
+                f"{EXTRACT_DEADLINE_TURN} ({EXTRACT_DEADLINE_TURN - turns} "
+                "turns left) -- mine governing documents and "
+                "templates into a notes file (key values + source "
+                "document/clause) in ONE batched inspection, no "
+                "ls loops; then write "
+                + (
+                    f"{nxt_file}{due} into {out_dir}/."
+                    if nxt_file
+                    else f"deliverables into {out_dir}/."
+                )
+            )
+        elif nxt_file:
+            notes = (
+                ""
+                if self.extracted
+                else " Notes unfinished -- write from best values "
+                "you have, fill gaps later; no more exploring."
+            )
+            nxt = (
+                f"Next: WRITE {nxt_file}{due} into {out_dir}/ "
+                f"({left} file(s) left; all valid first, improve "
+                "after). Small chunks / short script, real "
+                "extracted values only. Do NOT regenerate or "
+                "re-zip files already produced -- the harness "
+                f"zips loose required files itself.{notes}"
             )
         else:
             nxt = (
@@ -968,6 +1133,49 @@ def _repeat_blocked(
     )
 
 
+def _regen_blocked_target(
+    call: dict[str, Any], progress: ProgressState
+) -> str:
+    """Required file this bash call would regenerate needlessly.
+
+    Run #18: constraint_register was regenerated 4x (each exit
+    0, landing loose) while calculations.pdf/design_basis.md
+    were never attempted, because "missing from the zip" was
+    read as "regenerate". A bash generator naming a required
+    file that is already produced loose or already in the zip
+    (not missing, not placeholder-bad) while other required
+    files are still missing is blocked; the observation names
+    the next file instead. write_file is exempt (append chunks
+    legitimately revisit one file), as are zip/inspection
+    commands. Placeholder-bad files may regenerate -- fixing
+    them is the work.
+    """
+    if call.get("name") != "bash" or not progress.missing_files:
+        return ""
+    command = str(_call_args(call).get("command", ""))
+    if _is_inspection(call) or "zip" in command.split()[:2]:
+        return ""
+    if "unzip" in command or "submission.zip" in command:
+        return ""
+    for name in progress.required_files:
+        if name not in command:
+            continue
+        if name in progress.bad_files:
+            continue
+        produced = name in progress.produced_files
+        in_zip = (
+            name not in progress.missing_files
+            and progress.deliverable_status
+            in ("incomplete", "placeholder", "ok", "ok_basic")
+        )
+        others_missing = [
+            m for m in progress.missing_files if m != name
+        ]
+        if (produced or in_zip) and others_missing:
+            return name
+    return ""
+
+
 def _deliverable_reminder(
     path: str,
     status: str,
@@ -975,6 +1183,8 @@ def _deliverable_reminder(
     stage: str,
     repeats: int,
     detail: str = "",
+    next_file: str = "",
+    deadline: int | None = None,
 ) -> str:
     """Repeated checkpoint/wrap-up order while the zip is not real.
 
@@ -993,21 +1203,24 @@ def _deliverable_reminder(
     """
     out_dir = os.path.dirname(path) or "."
     state = f"{status} ({detail})" if detail else status
+    target = next_file or "the first deliverable file"
+    due = f" (due by turn {deadline})" if deadline is not None else ""
     return (
         f"{stage.upper()} REMINDER #{repeats} ({turns} turns used): "
         f"{path} is still {state} -- only this zip is graded. "
         "Real extracted values only; fake formats bounce. "
         "Small steps, no exploration: "
-        "THIS turn emit one write_file call with the first ~800 "
-        f"characters of the first deliverable file into {out_dir}/ "
-        "(best values you have; approximate beats missing; "
-        "absolute paths only -- relative paths land in the wrong "
-        "folder). "
+        f"THIS turn produce {target}{due} into {out_dir}/ -- "
+        "one write_file call with its first ~800 characters, or "
+        "a short generator script (under ~800 characters; long "
+        "heredocs die as bad JSON, run #18). Best values you "
+        "have; approximate beats missing; absolute paths only. "
         "Continue with write_file append=true chunks, one file per "
         "turn -- never all files in one reply, it gets truncated "
-        "before the tool call lands. When the files exist, zip "
-        f"exactly them into {path} and verify with `unzip -l` "
-        "that every required file is listed with non-zero size."
+        "before the tool call lands. Do NOT regenerate or "
+        "re-zip files already produced: the harness zips loose "
+        "required files into the deliverable itself. All files "
+        "valid first, improve after."
     )
 
 
@@ -1032,8 +1245,11 @@ SYSTEM = (
     "binary files use bash with Python instead (openpyxl for .xlsx, ezdxf "
     "for .dxf) and print a compact summary -- tool output is clipped and "
     "context is scarce. "
-    "Keep tool arguments short (~1000 characters): long arguments "
-    "risk invalid-JSON rejection and mid-argument truncation. "
+    "Keep tool arguments short (~800 characters): long arguments "
+    "and long heredoc scripts risk invalid-JSON rejection and "
+    "mid-argument truncation (run #18 lost 7 attempts that way) "
+    "-- write generator scripts with write_file in chunks, then "
+    "run them with a short bash command. "
     "Build large files in pieces: "
     "write_file with at most ~800 characters, then write_file "
     "append=true for each next chunk (or a short script that "
@@ -1041,23 +1257,29 @@ SYSTEM = (
     "and scripts: bash starts in the workdir above, so a relative "
     "path like output/... writes to the wrong folder and the "
     "deliverable zip stays empty (run #16 scored 0 exactly this way). "
-    "Extraction first, writing second: before any deliverable, mine "
-    "the governing documents and templates/ and write a notes file "
-    "(absolute path, e.g. {workdir}/notes.md) listing every key "
-    "value, clause and template structure you will use, each with "
-    "its source document/clause; then generate each deliverable "
-    "from those extracted values by code. Every number in a "
-    "deliverable must trace to your notes -- invented values, a "
-    "CSV renamed .xlsx, an empty DXF and a placeholder PDF all "
-    "score 0, and the harness format-checks every required file "
-    "(real xlsx structure, DXF entities, extractable PDF text) "
-    "and bounces fakes back to you. "
+    "Extraction first, writing second, both timeboxed: turns "
+    "1-6 only to mine the governing documents and templates/ "
+    "and write a notes file (absolute path, e.g. "
+    "{workdir}/notes.md) listing every key value, clause and "
+    "template structure with its source document/clause -- "
+    "one batched inspection, no ls loops. From turn 6 you "
+    "write deliverables whether or not notes are finished, "
+    "following the progress-state schedule: each required "
+    "file has a turn deadline and the next file is named; "
+    "all files valid first, improve after. Never regenerate "
+    "or re-zip a file already produced -- the harness zips "
+    "loose required files into the deliverable itself (run "
+    "#18 regenerated one file 4x while two were never "
+    "attempted). Every number must trace to your notes -- "
+    "invented values, a CSV renamed .xlsx, an empty DXF and "
+    "a placeholder PDF all score 0, and the harness "
+    "format-checks every required file (real xlsx structure, "
+    "DXF entities, extractable PDF text) and bounces fakes. "
     "Do all arithmetic by running code, never in your head. Turns are "
     "scarce and rate-limited: write a first complete version of each "
-    "deliverable early (by turn 10 at the latest) exactly where and in "
-    "the format the task asks for, zip and verify it, then improve in "
-    "place and re-zip after every change, so a complete gradable "
-    "deliverable is always on disk. "
+    "deliverable on schedule exactly where and in "
+    "the format the task asks for, verify it, then improve in "
+    "place, so a complete gradable deliverable is always on disk. "
     "Your reply text is never executed and never graded -- only files on "
     "disk are graded. Never paste code into your reply: run it with the "
     "bash tool instead. Your first reply must call a tool. Every reply: "
@@ -1753,17 +1975,59 @@ def _required_files(instruction: str) -> list[str]:
 # chars; .csv/.tsv >= 4 non-empty lines; .json must parse
 # non-empty; .svg/.html/.xml >= 500 chars; images magic bytes.
 # Failures report PLACEHOLDER with each file + reason named.
-# Any crash exits nonzero and the shell reports INVALID.
+# Repackage (run #18): before judging, loose required files
+# sitting beside the zip that are missing from it are added
+# by the harness (existing entries preserved, only missing
+# ones added, detail says "harness zipped loose: ...") --
+# the model regenerated a loose file 4x because the zip was
+# built once and never rebuilt. Missing/empty zip with no
+# loose files reports MISSING/EMPTY with the missing list.
+# Any other crash exits nonzero and the shell reports INVALID.
 _ZIP_CHECK_SCRIPT = (
     "import base64,io,json,os,re,sys,zipfile,zlib\n"
-    "z=zipfile.ZipFile(sys.argv[1])\n"
-    "bad=z.testzip()\n"
-    "infos=z.infolist()\n"
-    "real=[i for i in infos if not i.is_dir() and i.file_size>0 "
-    "and os.path.basename(i.filename) not in ('.keep','.gitkeep')]\n"
+    "path=sys.argv[1]\n"
     "req=[r for r in sys.argv[2].split(',') if r]\n"
+    "outdir=os.path.dirname(os.path.abspath(path))\n"
+    "loose={r:os.path.join(outdir,r) for r in req\n"
+    " if os.path.isfile(os.path.join(outdir,r))\n"
+    " and os.path.getsize(os.path.join(outdir,r))>0}\n"
+    "def realof(infos):\n"
+    "    return [i for i in infos if i.file_size>0\n"
+    "     and os.path.basename(i.filename) not in ('.keep','.gitkeep')]\n"
+    "added=[]\n"
+    "try:\n"
+    "    z=zipfile.ZipFile(path); bad=z.testzip(); infos=z.infolist()\n"
+    "    keep={os.path.basename(i.filename).lower():(i.filename,z.read(i.filename))\n"
+    "     for i in realof(infos)}\n"
+    "except Exception:\n"
+    "    if not loose:\n"
+    "        if not os.path.exists(path):\n"
+    "            print('MISSING missing: '+', '.join(req)); sys.exit(0)\n"
+    "        if os.path.getsize(path)==0:\n"
+    "            print('EMPTY missing: '+', '.join(req)); sys.exit(0)\n"
+    "        raise\n"
+    "    z=None; bad=None; infos=[]; keep={}\n"
+    "missing=[r for r in req if r.lower() not in keep]\n"
+    "add=[r for r in missing if r in loose]\n"
+    "if add:\n"
+    "    # Repackage (run #18): loose required files beside the\n"
+    "    # zip are added by the harness -- only missing ones,\n"
+    "    # existing entries preserved, .keep placeholders\n"
+    "    # dropped. The model spent 4 turns regenerating a\n"
+    "    # file that was already loose in output/ because the\n"
+    "    # zip was never rebuilt; packaging is mechanical.\n"
+    "    tmp=path+'.tmp'\n"
+    "    with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as nz:\n"
+    "        for name,data in keep.values(): nz.writestr(name,data)\n"
+    "        for r in add:\n"
+    "            with open(loose[r],'rb') as fh: nz.writestr(r,fh.read())\n"
+    "    os.replace(tmp,path); added=add\n"
+    "    z=zipfile.ZipFile(path); bad=z.testzip(); infos=z.infolist()\n"
+    "real=realof(infos)\n"
     "by={os.path.basename(i.filename).lower():i for i in real}\n"
     "missing=[r for r in req if r.lower() not in by]\n"
+    "suffix=('; harness zipped loose: '+', '.join(added)\n"
+    " +' (do not regenerate)') if added else ''\n"
     "ENT={'LINE','LWPOLYLINE','POLYLINE','TEXT','MTEXT','CIRCLE',"
     "'ARC','INSERT','HATCH','DIMENSION','POINT','SPLINE','ELLIPSE',"
     "'SOLID','3DFACE','LEADER','MLINE'}\n"
@@ -1851,14 +2115,14 @@ _ZIP_CHECK_SCRIPT = (
     "if bad is not None:\n"
     "    print('INVALID corrupt entry '+bad)\n"
     "elif not real:\n"
-    "    print('HOLLOW entries: '+"
-    "(', '.join(i.filename for i in infos[:6]) or 'none'))\n"
+    "    print('HOLLOW missing: '+', '.join(missing)\n"
+    "     +' entries: '+(', '.join(i.filename for i in infos[:6]) or 'none'))\n"
     "elif missing:\n"
-    "    print('INCOMPLETE missing: '+', '.join(missing))\n"
+    "    print('INCOMPLETE missing: '+', '.join(missing)+suffix)\n"
     "elif badfiles:\n"
-    "    print('PLACEHOLDER '+'; '.join(badfiles))\n"
+    "    print('PLACEHOLDER '+'; '.join(badfiles)+suffix)\n"
     "else:\n"
-    "    print('OK '+str(len(real))+' files')\n"
+    "    print('OK '+str(len(real))+' files'+suffix)\n"
 )
 
 
@@ -1887,11 +2151,11 @@ async def _check_deliverable(
     req = ",".join(required).replace("'", "'\\''")
     command = (
         f"p='{safe}'\n"
-        "if [ ! -e \"$p\" ]; then echo MISSING\n"
-        "elif [ ! -s \"$p\" ]; then echo EMPTY\n"
-        "elif command -v python3 >/dev/null 2>&1; then\n"
+        "if command -v python3 >/dev/null 2>&1; then\n"
         f"  python3 -c \"{_ZIP_CHECK_SCRIPT}\" \"$p\" '{req}' "
         "2>/dev/null || echo INVALID\n"
+        "elif [ ! -e \"$p\" ]; then echo MISSING\n"
+        "elif [ ! -s \"$p\" ]; then echo EMPTY\n"
         "elif [ \"$(head -c 2 \"$p\")\" = \"PK\" ]; then echo OK_BASIC\n"
         "else echo INVALID\n"
         "fi"
@@ -1983,7 +2247,7 @@ async def solve(session: ple_bridge.Session) -> str:
     # Externalised progress state (run #14): right after the
     # instruction, updated in place every turn. User-role, so the
     # trimmer (tool/assistant history only) never touches it.
-    progress = ProgressState(deliverable_path)
+    progress = ProgressState(deliverable_path, required_files)
     state_message: dict[str, Any] = {
         "role": "user",
         "content": progress.render(0),
@@ -2088,8 +2352,7 @@ async def solve(session: ple_bridge.Session) -> str:
                 status, detail = await _check_deliverable(
                     session, deliverable_path, required_files
                 )
-                progress.deliverable_status = status
-                progress.deliverable_detail = detail
+                progress.update_deliverable(status, detail)
                 await session.log(
                     f"budget stage {stage}: turns={turns} attempts={attempts} "
                     f"elapsed={elapsed:.0f}s charged_tokens={charged_tokens} "
@@ -2119,8 +2382,7 @@ async def solve(session: ple_bridge.Session) -> str:
                 status, detail = await _check_deliverable(
                     session, deliverable_path, required_files
                 )
-                progress.deliverable_status = status
-                progress.deliverable_detail = detail
+                progress.update_deliverable(status, detail)
                 if stage not in stage_fired:
                     stage_fired.add(stage)
                     await session.log(
@@ -2156,9 +2418,12 @@ async def solve(session: ple_bridge.Session) -> str:
                         messages.remove(stage_message)
                         stage_message = None
                     reminder_repeats += 1
+                    nxt = progress.next_file()
                     text = _deliverable_reminder(
                         deliverable_path, status, turns, stage,
                         reminder_repeats, detail,
+                        next_file=nxt,
+                        deadline=progress.deadline_for(nxt) if nxt else None,
                     )
                     if reminder_message is not None and any(
                         m is reminder_message for m in messages
@@ -2201,12 +2466,22 @@ async def solve(session: ple_bridge.Session) -> str:
                 }
             )
         final_wrap = wrap_up or hard_stop
-        # Staged reasoning effort (run #17): high while exploring/
-        # extracting, medium once writing. Stub/scripted models
-        # have no set_stage and are skipped.
+        # Staged reasoning effort (runs #17/#18): high only
+        # while extracting (turns 1-6, notes not yet written),
+        # low while writing files to schedule (medium writing
+        # burned 6 bad-JSON attempts + 1 truncation in #18;
+        # gates/schedule/repackage force form at low), medium
+        # once a complete valid zip exists to improve.
+        # Stub/scripted models have no set_stage and are skipped.
+        if progress.deliverable_status in ("ok", "ok_basic"):
+            phase = "improve"
+        elif turns < EXTRACT_DEADLINE_TURN and not progress.extracted:
+            phase = "explore"
+        else:
+            phase = "write"
         set_stage = getattr(model, "set_stage", None)
         if set_stage is not None:
-            set_stage(progress.stage)
+            set_stage(phase)
         state_message["content"] = progress.render(turns)
         # Keep the prompt under budget: Groq rejects a single request
         # whose prompt + max_completion_tokens exceeds 8,000 with 413
@@ -2509,8 +2784,7 @@ async def solve(session: ple_bridge.Session) -> str:
                 status, detail = await _check_deliverable(
                     session, deliverable_path, required_files
                 )
-                progress.deliverable_status = status
-                progress.deliverable_detail = detail
+                progress.update_deliverable(status, detail)
                 if status in ("ok", "ok_basic", "uncheckable"):
                     return session.final_message
                 if guard_nudges >= MAX_DELIVERABLE_NUDGES:
@@ -2576,7 +2850,34 @@ async def solve(session: ple_bridge.Session) -> str:
             key = _call_key(call, progress.generation)
             entry = progress.seen(key)
             verdict = _repeat_verdict(call, entry, progress.stage)
-            if verdict == "block" and entry is not None:
+            regen = _regen_blocked_target(call, progress)
+            if regen:
+                # Run #18 loop: regenerating a produced file
+                # while others were never attempted. Block and
+                # name the next scheduled file.
+                nxt = progress.next_file()
+                if nxt == regen:
+                    nxt = next(
+                        (m for m in progress.missing_files if m != regen),
+                        nxt,
+                    )
+                due = progress.deadline_for(nxt)
+                content = (
+                    f"[harness: BLOCKED regeneration -- not "
+                    f"executed. {regen} is already produced; the "
+                    "harness zips loose required files itself, "
+                    "so re-running its generator wastes an "
+                    f"attempt. Produce {nxt} next"
+                    + (f" (due by turn {due})" if due else "")
+                    + " into "
+                    f"{os.path.dirname(deliverable_path)}/ -- "
+                    "all files valid first, improve after.]"
+                )
+                await session.log(
+                    f"regen blocked: {regen} already produced; "
+                    f"next is {nxt}"
+                )
+            elif verdict == "block" and entry is not None:
                 content = _repeat_blocked(
                     entry, deliverable_path, progress.stage
                 )
@@ -2591,6 +2892,44 @@ async def solve(session: ple_bridge.Session) -> str:
                 progress.record(
                     key, _call_label(call), turns, content, call
                 )
+                # Script-landing check (runs #16/#18): a
+                # generator naming a required file either
+                # failed (target NOT produced -- fix it, do
+                # not move on assuming it exists) or exited 0
+                # without the absolute output path (landed in
+                # the wrong folder, run #16). Name it now;
+                # a clean landing needs no warning -- the
+                # harness repackages loose files itself.
+                if call.get("name") == "bash":
+                    command = str(
+                        _call_args(call).get("command", "")
+                    )
+                    out_dir = os.path.dirname(deliverable_path)
+                    for name in progress.required_files:
+                        if name not in command or (
+                            "unzip" in command
+                            or "submission.zip" in command
+                        ):
+                            continue
+                        if "exit code 0" not in content:
+                            content += (
+                                f"\n[harness: script failed -- "
+                                f"{name} was NOT produced. Fix "
+                                "the error in a small chunk and "
+                                f"re-run; verify with ls -l "
+                                f"{out_dir}/{name}.]"
+                            )
+                        elif f"{out_dir}/{name}" not in command:
+                            content += (
+                                f"\n[harness: {name} may not "
+                                f"have landed in {out_dir}/ "
+                                "(no absolute output path in "
+                                "the script). Verify with "
+                                f"ls -l {out_dir}/{name}; if "
+                                "absent, re-run writing to "
+                                "that absolute path.]"
+                            )
+                        break
                 if verdict == "warn" and prior is not None:
                     content += _repeat_warning(prior, deliverable_path)
                     await session.log(

@@ -502,3 +502,18 @@ PASS in 0.58s
   - **推理等级分阶段（不 flat high）**：gpt-oss 探索/提取阶段 **high**（检查类调用短、截断风险低，提取质量决定分数），checkpoint 起写作阶段 **medium**（截断烧 attempt，#17 在 medium 已花 37 次/190k，flat high 可能文件都写不完）。`REASONING_EFFORT=auto` 选分阶段（submission.yaml env 同步，只动 env + 注释，model_api 没动），flat 等级仍可覆盖，`off` 省略。截断纠正 + placeholder 门 + done 门三重兜底；charged 按 requested size 计、与 effort 无关。solve() 每轮把 budget stage 推给模型（`set_stage`），stub/脚本模型无此方法自动跳过。
 - **验证**：test_harness_guards.py **60/60**（新增 4：#17 真形状判 placeholder 点名三件、真形状过 + 阈值保守不误杀（二进制 DXF/大 PDF 放行、短 md/薄 xlsx 判）、placeholder done 打回点名后 OK 放行、状态块提取标记；更新 4：状态映射加 placeholder、zip 脚本真形状夹具、推理分阶段 auto/flat/off、system 提取优先文案）；smoke **6/6**（env 断言 REASONING_EFFORT=auto）；test_groq_proxy.py **11 过**（2 skip，同前沙箱原因）；py_compile + 三个 YAML 校验全过。没调真 Groq、没触发 workflow。
 - 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。上传和 dev-run #18 等主代理确认（今天额度已用大半，#18 可能等明天）。
+
+## Step 20 — dev-run #18 结果与节奏层修复（2026-12-17）
+
+- **dev-run #18（run 49942454377，31m11s）workflow success，分数仍 0.000，退步**：交付包里只有 1/5 文件（lateral_schedule.xlsx 真 xlsx 9388 字节），缺 diaphragm_plan.dxf / constraint_register.xlsx / calculations.pdf / design_basis.md。25 轮、32 次 attempt（+总结 33）、charged 188886、硬停时 incomplete，提醒连发 19 次。
+- **时间花在哪（日志实锤）**：① 第 1–10 轮纯 `ls -R` 打转（templates 查 3 次、根目录 2 次、30_structural 2 次），task.md 第 7 轮才读，**governing documents 一份没读、notes 从没写**——提取优先只存在于 prompt，模型没执行；checkpoint 第 10 轮才开始逼。② **坏 JSON 7 次**（第 9/12/16/20/21/23/25 轮）+ 截断 1 次（第 14 轮）= 33 次请求里 8 次白烧，charged 约 46k；多发生在写作阶段的长 heredoc 生成脚本。③ lateral_schedule 重写 3 次（第 12/15/16 轮），第 17 轮打包进 zip 后**再没重打**；dxf 第 18 轮落盘（107 字节、1 个 LINE，placeholder 级）、constraint_register 第 20/21/23/25 轮**生成 4 次全部 exit 0 落盘**（4951 字节），但提醒说「missing from zip」，模型理解成「重新生成」，循环重做已产出文件，calculations.pdf 和 design_basis.md **从未尝试**。最终总结幻觉五件套齐全。
+- **推理分阶段评估**：high 探索阶段（第 1–10 轮、11 次 attempt）1 次坏 JSON、0 截断，但产出只有 ls 循环——high 没买到任何可观测收益；medium 写作阶段 6 次坏 JSON + 1 截断，长脚本参数 + 推理一起撞 1536 上限。结论：问题不在探索推理太高，在写作推理太高 + 脚本太长。
+- **修复（本地提交，待传；不触发运行）**：
+  - **提取限时**：提取硬上限第 6 轮（`PLE_EXTRACT_TURN`），状态块倒计时；过时 notes 没写完也强制转写作，缺口改进阶段补。checkpoint 10 → **8 轮**对齐第一个文件截止。
+  - **逐文件排期**：要求文件 i 截止轮次 = 6 + 2×(i+1)（五件套 8/10/12/14/16，完整 zip 约第 17 轮，后半预算留给坏 JSON 回收和质量改进）；状态块每轮点名下一个文件 + 截止 + 剩余件数 + OVERDUE，「先全部合格、再改进」写死在 system/checkpoint/提醒。
+  - **harness 自动补包**：交付检查脚本先把 output/ 里散落的、zip 里缺的要求文件补进 zip（只加缺的、保留已有条目、丢 .keep、detail 注明 harness zipped loose），再判 hollow/incomplete/placeholder。打包是机械动作，不再花模型轮次重打/重生成；missing/empty 也带缺件清单。#18 形状手工验：zip 1 件 + 散文件 2 件 → 补包后 INCOMPLETE 只缺 pdf/md。
+  - **防重生成拦截**：bash 生成脚本点名已产出（散落落盘或已在 zip）且非 placeholder 的要求文件、同时还有其它文件缺失时，**不执行**，观察点名下一个文件和截止。write_file append 豁免（分块续写合法），placeholder 文件可重生成（修复是正事）。
+  - **脚本落盘检查**：生成脚本失败 → 工具结果点名「target NOT produced，修好重跑 + ls 验证」；exit 0 但脚本里没有绝对输出路径 → 警告可能落错目录（#16 病）+ ls 验证命令。顺带修 produced 标记的 exit code 字符串（工具结果是 `exit code 0` 不是 `exit_code=0`）。
+  - **推理再分阶段：high-extract（仅第 1–6 轮且 notes 未写）/ low-write / medium-improve**（完整合格 zip 存在后）。low 抢跑风险由排期 + 格式门 + done 门 + 自动补包兜底；charged 与 effort 无关。system prompt 同步：工具参数 ~800 字符上限、生成脚本 write_file 分块写再短命令运行、长 heredoc 点名 #18 坏 JSON。
+- **验证**：test_harness_guards.py **64/64**（新增 4：排期截止/OVERDUE/下一个文件、补包散文件（#18 形状 + 无 zip 全散文件补包 OK）、重生成拦截不执行且点名下一个、推理三阶段；更新 4：hollow detail 带缺件清单、提取倒计时文案、checkpoint 推理 low、system 节奏文案）；smoke / proxy / py_compile / YAML 见提交说明。没调真 Groq、没触发 workflow、submission.yaml 只动注释（model_api 没碰）。
+- 待传文件：harness.py、submission.yaml、tests/test_harness_guards.py、tests/smoke_test.py、PROGRESS.md。上传和 dev-run #19 等主代理确认（明天额度刷新后）。
